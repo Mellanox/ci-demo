@@ -81,6 +81,8 @@ When using Kubernetes, the Jenkins server must have the Kubernetes cloud(s) refe
 | `activeDeadlineSeconds` | `int` |
 | `arch_table` | `map` |
 
+`imagePullSecrets` is a YAML list of Kubernetes secret names, or a string holding `[]`, a bracketed list such as `"['secret-a', 'secret-b']"` (quotes around names are optional) or a single name. Each name must be a valid Kubernetes secret name: lowercase letters, digits, `-` and `.`. The value is parsed as data, never evaluated as Groovy; anything else fails the build with a config error.
+
 `activeDeadlineSeconds` sets the pod spec field of the same name on the matrix and image-build pods: Kubernetes terminates a pod that many seconds after it starts, even when the build that created it is gone. It can also be set per image under `runs_on_dockers`, where it overrides the global `kubernetes` value. Unset = the pipeline timeout (`timeout_minutes`, default 90 minutes) plus 10 minutes, `0` = no deadline. Any value other than a non-negative integer fails the build. The deadline also ends a healthy pod, so keep an explicit value above the pipeline timeout:
 
 ```yaml
@@ -176,6 +178,19 @@ All are optional in schema.
 | `credentialsId` | `str/list(str)` |
 | `args` | `list/map/str` |
 | `env` | `map` |
+
+### Selectors
+
+`containerSelector` and `agentSelector` take a map written as a string, or a list of such strings; a step runs where any of them matches:
+
+```yaml
+containerSelector: "{name: 'ubuntu2204', variant: 1}"
+agentSelector:
+  - "{nodeLabel: 'hpc-test-node-inbox'}"
+  - "{nodeLabel: 'hpc-.*'}"
+```
+
+Keys are plain names. Values are single- or double-quoted strings, matched as regular expressions, or integers. Inside quotes, only `\\`, `\'`, `\"` and `\$` are escapes, and `$` must be escaped in double quotes. Selectors are parsed as data, never evaluated as Groovy; anything else fails the build with a config error. See `.ci/examples/job_matrix_k8_selectors.yaml`.
 
 ## Minimal Valid Example
 
