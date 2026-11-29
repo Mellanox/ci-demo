@@ -105,6 +105,8 @@ These mirror the `kubernetes:` block and apply only to K8s placement. If unset, 
 | `privileged` | `false` (run); `true` (build pod for podman) | |
 | `limits` | `{memory: 8Gi, cpu: 4000m}` | YAML inline map. |
 | `requests` | `{memory: 8Gi, cpu: 4000m}` | YAML inline map. |
+| `jnlp_limits` | unset (no override) | Resource limits of the `jnlp` agent container. YAML map (inline or block). An empty `{}` overrides a global value. |
+| `jnlp_requests` | unset (no override) | Resource requests of the `jnlp` agent container. Same format as `jnlp_limits`. |
 | `annotations` | `[]` | List of annotations. |
 | `caps_add` | `[]` | List of Linux capabilities. |
 | `tolerations` | `[]` | List of toleration entries. |
@@ -211,6 +213,21 @@ runs_on_dockers:
      nodeLabel: 'swx-clx01 || swx-clx02',    # run on these BM agents
      arch: 'x86_64'}
 ```
+
+**Set resources for the `jnlp` agent container**
+
+```yaml
+kubernetes:
+  jnlp_limits:   {memory: 512Mi, cpu: 500m}   # global default for all images
+  jnlp_requests: {memory: 256Mi, cpu: 250m}
+
+runs_on_dockers:
+  - {name: 'small', url: 'harbor.mellanox.com/toolbox/ngci-centos:7.9.2009', arch: 'x86_64'}
+  - {name: 'big-ws', url: 'harbor.mellanox.com/toolbox/ngci-centos:7.9.2009', arch: 'x86_64',
+     jnlp_limits: {memory: 2Gi, cpu: 1}}      # per-image override
+```
+
+Applies to both run pods and image-build pods. When unset, the `jnlp` container gets no resources from ci-demo.
 
 **Conditionally enabled container (toggled by job parameter `run_arm`)**
 
