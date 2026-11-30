@@ -160,6 +160,24 @@ def forceCleanupWS() {
 }
 
 
+// Runs body in the top-level 'workspace' path when the config sets one, else in the node's default workspace.
+def inWorkspace(config, Closure body) {
+    def path = getConfigVal(config, ['workspace'], null)
+    if (path) {
+        // forceCleanup() pastes the workspace into an unquoted rm -rf: a space or a '..' segment would widen it.
+        if (!(path ==~ '^(?!.*(^|/)\\.\\.?(/|$))/[A-Za-z0-9._@+-]+(/[A-Za-z0-9._@+-]+)*$')) {
+            reportFail('workspace', "workspace '${path}' must be an absolute path of letters, digits and ._@+- " +
+                       "with no '.' or '..' segment")
+        }
+        config.logger.debug("Running in workspace ${path}")
+        ws(path) {
+            body()
+        }
+    } else {
+        body()
+    }
+}
+
 def getArchConf(config, arch) {
 
     def k8sArchConfTable = [:]
@@ -947,9 +965,11 @@ spec:
     {
         retry(count: 2, conditions: [kubernetesAgent(), nonresumable()]) {
             node(POD_LABEL) {
-                stage (branchName) {
-                    container(cname) {
-                        runSteps(image, config, branchName, axis, steps, 'k8')
+                inWorkspace(config) {
+                    stage (branchName) {
+                        container(cname) {
+                            runSteps(image, config, branchName, axis, steps, 'k8')
+                        }
                     }
                 }
             }
@@ -1016,21 +1036,23 @@ def runAgent(image, config, branchName=null, axis=null, Closure func, runInDocke
     config.logger.debug("Running on agent with label: ${nodeName} branch: ${branchName} - docker: " + runInDocker)
 
     node(nodeName) {
-        forceCleanupWS()
-        unstashWS(getStashName(), config)
-        onUnstash()
-        stage(branchName) {
-            env.WORKSPACE = pwd()
-            if (runInDocker) {
-                def opts = getDockerOpt(config)
-                if (image.privileged && image.privileged == 'true') {
-                    opts += " --privileged "
+        inWorkspace(config) {
+            forceCleanupWS()
+            unstashWS(getStashName(), config)
+            onUnstash()
+            stage(branchName) {
+                env.WORKSPACE = pwd()
+                if (runInDocker) {
+                    def opts = getDockerOpt(config)
+                    if (image.privileged && image.privileged == 'true') {
+                        opts += " --privileged "
+                    }
+                    docker.image(image.url).inside(opts) {
+                        func(image, config, branchName, axis, "docker")
+                    }
+                } else {
+                    func(image, config, branchName, axis, "baremetal")
                 }
-                docker.image(image.url).inside(opts) {
-                    func(image, config, branchName, axis, "docker")
-                }
-            } else {
-                func(image, config, branchName, axis, "baremetal")
             }
         }
     }

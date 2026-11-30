@@ -1,0 +1,47 @@
+---
+job: ci-k8-workspace
+
+kubernetes:
+  cloud: swx-k8s
+  namespace: default
+  serviceAccount: jenkins
+  hostNetwork: false
+  privileged: false
+  limits: "{memory: 2Gi, cpu: 1000m}"
+  requests: "{memory: 512Mi, cpu: 250m}"
+  caps_add: "[]"
+  tolerations: "[]"
+  imagePullSecrets: "[]"
+
+arch_table:
+  x86_64:
+    nodeSelector: "kubernetes.io/os=linux,kubernetes.io/arch=amd64"
+    jnlpImage: "jenkins/inbound-agent:latest"
+  aarch64:
+    nodeSelector: "kubernetes.io/os=linux,kubernetes.io/arch=arm64"
+    jnlpImage: "jenkins/inbound-agent:latest"
+
+# Every lane runs in this path instead of the job's default workspace.
+workspace: /home/jenkins/agent/workspace/ci-demo-fixed-workspace
+
+runs_on_dockers:
+  - {name: "ubuntu-x86_64", url: "ubuntu:22.04", arch: "x86_64"}
+  - {name: "ubuntu-aarch64", url: "ubuntu:22.04", arch: "aarch64"}
+
+matrix:
+  axes:
+    arch:
+      - x86_64
+      - aarch64
+  include:
+    - {arch: '${TARGET_ARCH}'}
+
+steps:
+  - name: Runs in the configured workspace
+    run: |
+      set -eu
+      expected=/home/jenkins/agent/workspace/ci-demo-fixed-workspace
+      echo "PWD=$(pwd -P) WORKSPACE=${WORKSPACE}"
+      test "$(pwd -P)" = "${expected}"
+      test "${WORKSPACE}" = "${expected}"
+      test -f .ci/job_matrix_workspace_k8.yaml

@@ -53,6 +53,7 @@ Source of truth: `schema_validator/ci_demo_schema.yaml`.
 | `timeout_minutes` | `int/str` | no | Pipeline timeout |
 | `timeout` | `int/str` | no | Global step timeout |
 | `failFast` | `bool` | no | Stop parallel execution on first failure |
+| `workspace` | `str` | no | Absolute path each lane runs in instead of the node's default workspace (letters, digits and `._@+-` per segment; no `.` or `..` segment), so jobs that share a build cache share their paths too. On Kubernetes keep it under the agent's working directory (`/home/jenkins/agent`), which the jnlp and build containers share; on a shared agent a busy path gets an `@N` suffix |
 
 ## Section Schemas
 
