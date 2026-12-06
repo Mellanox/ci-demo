@@ -15,6 +15,19 @@ int call(ctx, oneStep, config) {
         library('swx-jenkins-lib')
     }
 
+    // library() returns at once while another parallel branch is still loading it
+    def slurmLib = null
+    for (int attempt = 0; slurmLib == null; attempt++) {
+        try {
+            slurmLib = slurm
+        } catch (MissingPropertyException e) {
+            if (attempt >= 30) {
+                throw e
+            }
+            sleep(time: 2, unit: 'SECONDS')
+        }
+    }
+
     if (!args || args.size() < 1) {
         ctx.reportFail(oneStep.name, 'fatal: slurm module expects at least 1 arg')
         return 1
@@ -56,7 +69,7 @@ int call(ctx, oneStep, config) {
 
     def rawResult = null
     withEnv(vars) {
-        rawResult = slurm."${stepRun}"(args)
+        rawResult = slurmLib."${stepRun}"(args)
     }
     if (rawResult == false) {
         return 1
