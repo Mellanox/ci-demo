@@ -566,14 +566,17 @@ EOF
 fi
 
 fail_count=0
+conf_index=0
 for conf in "${conf_files[@]}"; do
+  conf_index=$((conf_index + 1))
   conf_rel="${conf}"
   if [[ "${conf_rel}" == ./* ]]; then
     conf_rel="${REPO_MOUNT}/${conf_rel#./}"
   elif [[ "${conf_rel}" != /* ]]; then
     conf_rel="${REPO_MOUNT}/${conf_rel}"
   fi
-  conf_base=$(basename "${conf_rel}")
+  # The list position keeps apart the logs of configs that share a file name.
+  conf_base="${conf_index}.$(basename "${conf_rel}")"
 
   if [[ -n "${SKIP_REGEX}" && "${conf_rel}" =~ ${SKIP_REGEX} ]]; then
     echo "SKIP ${conf_rel} (matched SKIP_REGEX)"
@@ -581,8 +584,8 @@ for conf in "${conf_files[@]}"; do
   fi
 
   for target_arch in "${target_arch_list[@]}"; do
-    echo "[9/9] Running ${conf_rel} with TARGET_ARCH=${target_arch}"
     output_prefix="${conf_base}.${target_arch}"
+    echo "[9/9] Running ${conf_rel} with TARGET_ARCH=${target_arch} (logs: ${LOG_DIR}/${output_prefix}.*)"
     job_output_log="${LOG_DIR}/${output_prefix}.job-output.log"
     set +e
     jenkins_cli build ci-demo -p "conf_file=${conf_rel}" -p "TARGET_ARCH=${target_arch}" -s -v \
