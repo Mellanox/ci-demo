@@ -190,7 +190,7 @@ agentSelector:
   - "{nodeLabel: 'hpc-.*'}"
 ```
 
-Keys are plain names. Values are single- or double-quoted strings, matched as regular expressions, or integers. Inside quotes, only `\\`, `\'`, `\"` and `\$` are escapes, and `$` must be escaped in double quotes. Selectors are parsed as data, never evaluated as Groovy; anything else fails the build with a config error. See `.ci/examples/job_matrix_k8_selectors.yaml`.
+Keys are plain names. Values are single- or double-quoted strings, matched as regular expressions, or integers. Inside quotes, only `\\`, `\'`, `\"` and `\$` are escapes, and `$` must be escaped in double quotes. Selectors are parsed as data, never evaluated as Groovy, and anything else fails the build with a config error. The exception is unquoted `true` and `false`: they still parse, but a selector with one never matches, and it fails the build when the container or agent entry has that key, so do not use them. See `.ci/examples/job_matrix_k8_selectors.yaml`.
 
 ## Minimal Valid Example
 
