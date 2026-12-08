@@ -121,7 +121,7 @@ These mirror the `kubernetes:` block and apply only to K8s placement. If unset, 
 1. **Force flag:** the Jenkins parameter / env var `build_dockers` is `true` (defined as a job parameter in [.ci/proj_jjb.yaml:22-25](../.ci/proj_jjb.yaml#L22-L25)).
 2. **Dockerfile changed:** the path in `file:` appears in the changed-files list (computed by `getChangedFilesList()` from the PR or commit diff, [Matrix.groovy:1225-1265](../src/com/mellanox/cicd/Matrix.groovy#L1225-L1265)).
 3. **Dependency changed:** any path listed in `deps:` appears in the changed-files list.
-4. **Image missing in registry:** *only when `deps:` is unset* — if the registry doesn't have `url`, build it. With `deps:` set, the registry-existence check is skipped: dependencies are the sole signal.
+4. **Image missing in registry:** when none of the above applies and the registry doesn't have `url`, build it.
 
 The changed-files list is what `git diff` produces against the merge base of the PR (or the previous commit on push builds). Paths must match exactly — repo-relative, no leading `./`.
 
@@ -144,10 +144,11 @@ Rebuild triggers for this entry:
 - A change to `.ci/Dockerfile.ubuntu24-04` (the Dockerfile itself).
 - A change to any of the three `deps:` files.
 - A user-forced run with `build_dockers=true`.
+- No image at `url` in the registry.
 
 A change to anything else — even other files in `.ci/` — does **not** trigger a rebuild. The previously pushed image is reused.
 
-> **Caveat.** Once you add `deps:`, the "image missing → build" fallback is **disabled** for that entry. If the image was never built (e.g. first run on a fresh registry) and none of the deps changed, the run will try to pull a non-existent image. Either bootstrap once with `build_dockers=true` or omit `deps:` for the first run.
+> **Note.** The registry check covers entries with `deps:` too: an image that was never built, or that was deleted from the registry, is rebuilt even when none of its dependencies changed. A rebuild for any other reason skips the check.
 
 ---
 
