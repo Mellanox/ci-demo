@@ -1374,7 +1374,7 @@ def imageExistsInRegistry(String img, config) {
         def quotedRepo = "'" + parts[0].replaceAll("'", "'\\\\''") + "'"
         def tag = parts.size() == 2 ? parts[1] : "latest"
         def quotedTag = "'" + tag.replaceAll("'", "'\\\\''") + "'"
-        result = run_shell("podman search --list-tags --format \"{{.Tag}}\" ${quotedRepo} 2> /dev/null | grep ${quotedTag}", "Check tag via podman search", false)
+        result = run_shell("podman search --list-tags --format \"{{.Tag}}\" ${quotedRepo} 2> /dev/null | grep -Fx -- ${quotedTag}", "Check tag via podman search", false)
         if (result.rc == 0) {
             config.logger.info("Image found in registry (podman search) - ${img}")
             return true

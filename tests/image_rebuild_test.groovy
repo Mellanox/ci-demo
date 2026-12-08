@@ -1,9 +1,10 @@
 // Unit tests for the rebuild decision of buildImage(config, image) in
 // Matrix.groovy (docs/RUNS_ON_DOCKERS.md, "Rebuild logic"). When nothing
 // forces a rebuild, an image is still built if the registry does not have it,
-// with or without `deps:`. A forced rebuild skips the registry check.
+// with or without `deps:`; a similarly named tag does not count. A forced
+// rebuild skips the registry check.
 // Run with scripts/run_groovy_tests.sh, or with any Groovy 2.4+ from the
-// repository root:
+// repository root (bash and grep on PATH):
 //   groovy tests/image_rebuild_test.groovy [path/to/Matrix.groovy]
 
 import org.codehaus.groovy.control.CompilerConfiguration
@@ -29,10 +30,12 @@ imports.addImports('com.cloudbees.groovy.cps.NonCPS')
 cc.addCompilationCustomizers(imports)
 
 // The registry holds the images in `registry`: `docker manifest inspect` and
-// `docker pull` find only those, and `podman search` finds nothing. Registry
-// checks and docker calls are recorded in `calls`, in order.
+// `docker pull` find only those. `podman search` lists the tags in `listing`,
+// and the command's own filter runs on that list in bash. Registry checks and
+// docker calls are recorded in `calls`, in order.
 Map env = [:]
 Set registry = [] as Set
+List listing = []
 List calls = []
 def binding = new Binding()
 binding.setVariable('env', env)
@@ -45,10 +48,13 @@ binding.setVariable('sh', { Map a ->
         calls << 'manifest ' + manifest.group(1)
         return registry.contains(manifest.group(1)) ? 0 : 1
     }
-    def search = script =~ /^podman search .* '([^']*)' 2> \/dev\/null \| .*$/
+    def search = script =~ /^podman search .* '([^']*)' 2> \/dev\/null (\| .*)$/
     if (search.matches()) {
         calls << 'search ' + search.group(1)
-        return 1
+        def tags = "printf '%s\\n' " + listing.collect { "'" + it + "'" }.join(' ')
+        def proc = new ProcessBuilder(['bash', '-c', tags + ' ' + search.group(2)]).start()
+        proc.waitForProcessOutput(new StringBuilder(), new StringBuilder())
+        return proc.exitValue()
     }
     calls << 'sh ' + script
     return 1
@@ -95,9 +101,14 @@ def check = { String label, ok, detail = '' ->
 }
 
 String IMG = 'registry.example/x86_64/ub24:20261208'
+String DOTTED = 'registry.example/x86_64/ub24:24.04'
+// The calls for an image that the registry check did not find, then built.
+def checkedAndBuiltOf = { String img ->
+    ['manifest ' + img, 'search ' + img.split(':')[0], 'pull ' + img, 'build ' + img, 'push ' + img]
+}
 List reused = ['manifest ' + IMG]
-List checkedAndBuilt = ['manifest ' + IMG, 'search registry.example/x86_64/ub24', 'pull ' + IMG,
-                        'build ' + IMG, 'push ' + IMG]
+List reusedAfterSearch = ['manifest ' + IMG, 'search registry.example/x86_64/ub24']
+List checkedAndBuilt = checkedAndBuiltOf(IMG)
 List builtUnchecked = ['build ' + IMG, 'push ' + IMG]
 List deps = ['.ci/install.sh']
 
@@ -106,12 +117,15 @@ List deps = ['.ci/install.sh']
 def decide = { Map opts ->
     env.clear()
     env.putAll(opts.env ?: [:])
+    String url = opts.url ?: IMG
     registry.clear()
     if (opts.inRegistry) {
-        registry << IMG
+        registry << url
     }
+    listing.clear()
+    listing.addAll(opts.listing ?: [])
     calls.clear()
-    Map image = [name: 'ub24', filename: '.ci/Dockerfile', build_args: '', url: IMG, deps: opts.deps]
+    Map image = [name: 'ub24', filename: '.ci/Dockerfile', build_args: '', url: url, deps: opts.deps]
     try {
         matrix.buildImage([logger: logger, cFiles: opts.changed ?: []], image)
     } catch (Throwable t) {
@@ -137,6 +151,12 @@ expect('no deps:, nothing changed, image in the registry: reused',
        decide(changed: ['src/app.c'], inRegistry: true), reused)
 expect('no deps:, nothing changed, image missing from the registry: built',
        decide(changed: ['src/app.c'], inRegistry: false), checkedAndBuilt)
+expect('deps:, nothing changed, the registry lists only similar tags: built',
+       decide(deps: deps, changed: ['src/app.c'], listing: ['20261208-other', '120261208']), checkedAndBuilt)
+expect('deps:, nothing changed, the registry lists the exact tag: reused',
+       decide(deps: deps, changed: ['src/app.c'], listing: ['20261208-other', '20261208']), reusedAfterSearch)
+expect('deps:, nothing changed, the registry lists 24x04 for 24.04: built',
+       decide(deps: deps, changed: ['src/app.c'], url: DOTTED, listing: ['24x04']), checkedAndBuiltOf(DOTTED))
 
 println "\n${passed} passed, ${failed} failed"
 if (failed || passed == 0) {
