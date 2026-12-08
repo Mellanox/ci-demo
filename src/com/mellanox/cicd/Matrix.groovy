@@ -1368,9 +1368,13 @@ def imageExistsInRegistry(String img, config) {
     }
     config.logger.debug("Podman manifest check failed (rc=${result.rc}), trying podman search")
 
-    // Try podman search --list-tags
-    def parts = img.split(':')
-    if (parts.size() >= 1) {
+    // Try podman search --list-tags if the reference names its registry: podman reads the text before
+    // the first '/' as the registry. The tag follows a ':' after the last '/'; an earlier ':' is a port.
+    def slash = img.lastIndexOf('/')
+    def host = slash > 0 ? img.split('/')[0] : ''
+    if (host.contains('.') || host.contains(':')) {
+        def colon = img.lastIndexOf(':')
+        def parts = colon > slash ? [img.substring(0, colon), img.substring(colon + 1)] : [img]
         def quotedRepo = "'" + parts[0].replaceAll("'", "'\\\\''") + "'"
         def tag = parts.size() == 2 ? parts[1] : "latest"
         def quotedTag = "'" + tag.replaceAll("'", "'\\\\''") + "'"
