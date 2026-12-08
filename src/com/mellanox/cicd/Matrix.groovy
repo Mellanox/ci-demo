@@ -1368,13 +1368,17 @@ def imageExistsInRegistry(String img, config) {
     }
     config.logger.debug("Podman manifest check failed (rc=${result.rc}), trying podman search")
 
-    // Try podman search --list-tags
-    def parts = img.split(':')
-    if (parts.size() >= 1) {
+    // Try podman search --list-tags if the reference names its registry: podman reads the text before
+    // the first '/' as the registry. The tag follows a ':' after the last '/'; an earlier ':' is a port.
+    def slash = img.lastIndexOf('/')
+    def host = slash > 0 ? img.split('/')[0] : ''
+    if (host.contains('.') || host.contains(':')) {
+        def colon = img.lastIndexOf(':')
+        def parts = colon > slash ? [img.substring(0, colon), img.substring(colon + 1)] : [img]
         def quotedRepo = "'" + parts[0].replaceAll("'", "'\\\\''") + "'"
         def tag = parts.size() == 2 ? parts[1] : "latest"
         def quotedTag = "'" + tag.replaceAll("'", "'\\\\''") + "'"
-        result = run_shell("podman search --list-tags --format \"{{.Tag}}\" ${quotedRepo} 2> /dev/null | grep ${quotedTag}", "Check tag via podman search", false)
+        result = run_shell("podman search --list-tags --format \"{{.Tag}}\" ${quotedRepo} 2> /dev/null | grep -Fx -- ${quotedTag}", "Check tag via podman search", false)
         if (result.rc == 0) {
             config.logger.info("Image found in registry (podman search) - ${img}")
             return true
@@ -1417,12 +1421,12 @@ def buildImage(config, image) {
                 need_build++
             }
         }
-    } else {
-        def imageExists = imageExistsInRegistry(img, config)
-        if (!imageExists) {
-            config.logger.info("Image NOT found in registry - ${img} - will build ${filename} ...")
-            need_build++
-        }
+    }
+
+    // With or without deps:, an image missing from the registry is built.
+    if (!need_build && !imageExistsInRegistry(img, config)) {
+        config.logger.info("Image NOT found in registry - ${img} - will build ${filename} ...")
+        need_build++
     }
 
     if (need_build) {
