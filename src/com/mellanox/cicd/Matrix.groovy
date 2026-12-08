@@ -1417,12 +1417,12 @@ def buildImage(config, image) {
                 need_build++
             }
         }
-    } else {
-        def imageExists = imageExistsInRegistry(img, config)
-        if (!imageExists) {
-            config.logger.info("Image NOT found in registry - ${img} - will build ${filename} ...")
-            need_build++
-        }
+    }
+
+    // With or without deps:, an image missing from the registry is built.
+    if (!need_build && !imageExistsInRegistry(img, config)) {
+        config.logger.info("Image NOT found in registry - ${img} - will build ${filename} ...")
+        need_build++
     }
 
     if (need_build) {
