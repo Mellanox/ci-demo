@@ -4,7 +4,9 @@
 // with or without `deps:`. A similarly named tag does not count, nor does a
 // tag of another repository: the tag list is read only for a reference that
 // names its registry, port included. A forced rebuild skips the registry check.
-// When the last check, `docker pull`, fails, a warning gives the reason.
+// When the last check, `docker pull`, fails, a warning names the image and the
+// exit code that Jenkins reports, or a fixed category when there is none; no
+// other exception text reaches the log.
 // Run with scripts/run_groovy_tests.sh, or with any Groovy 2.4+ from the
 // repository root (bash and grep on PATH):
 //   groovy tests/image_rebuild_test.groovy [path/to/Matrix.groovy]
@@ -34,9 +36,10 @@ cc.addCompilationCustomizers(imports)
 // The registry holds the images in `registry`: `docker manifest inspect` and
 // `docker pull` find only those. `podman search <term>` lists the tags in
 // `listings[term]`, and the command's own filter runs on that list in bash.
-// With `faults.manifest`, `docker manifest inspect` finds nothing. Registry
-// checks and docker calls are recorded in `calls`, in order, and logged
-// warnings in `warnings`.
+// With `faults.manifest`, `docker manifest inspect` finds nothing. A pull of
+// an image the registry lacks throws `faults.pullError`, by default what
+// Jenkins throws when a command exits nonzero. Registry checks and docker
+// calls are recorded in `calls`, in order, and logged warnings in `warnings`.
 Map env = [:]
 Set registry = [] as Set
 Map listings = [:]
@@ -80,7 +83,7 @@ docker.image = { img ->
     pulled.pull = { ->
         calls << 'pull ' + img
         if (!registry.contains(img.toString())) {
-            throw new IllegalStateException('no such image ' + img)
+            throw faults.pullError ?: new IOException('script returned exit code 1')
         }
     }
     return pulled
@@ -136,6 +139,7 @@ def decide = { Map opts ->
     listings.putAll(opts.listings ?: [:])
     faults.clear()
     faults.manifest = opts.manifestDown ?: false
+    faults.pullError = opts.pullError
     calls.clear()
     warnings.clear()
     Map image = [name: 'ub24', filename: '.ci/Dockerfile', build_args: '', url: url, deps: opts.deps]
@@ -189,9 +193,24 @@ expect('deps:, nothing changed, no manifest, the exact pull finds the image: reu
        decide(deps: deps, changed: ['src/app.c'], inRegistry: true, manifestDown: true),
        ['manifest ' + IMG, 'search ' + REPO, 'pull ' + IMG])
 check('deps:, nothing changed, the exact pull finds the image: no warning', warnings.isEmpty(), "got ${warnings}")
-decide(deps: deps, changed: ['src/app.c'], inRegistry: false)
-check('deps:, nothing changed, the pull fails: a warning gives the image and the reason',
-      warnings == ['docker pull failed for ' + IMG + ': no such image ' + IMG], "got ${warnings}")
+// A failed pull still builds the image. Its one warning gives the exit code
+// only when the message is exactly Jenkins's; any other text, such as these
+// multiline, credential-like dummy values, gives the fixed category.
+String NO_EXIT_CODE = 'error without an exit code'
+List pullFailures = [
+    ['a nonzero exit', new IOException('script returned exit code 1'), 'exit code 1'],
+    ['a negative exit code', new IOException('script returned exit code -2'), 'exit code -2'],
+    ['an exit code, then credential-like lines',
+     new IOException('script returned exit code 1\nAuthorization: Bearer DUMMY\npassword=DUMMY'), NO_EXIT_CODE],
+    ['an exit code too long for an int', new IOException('script returned exit code 12345678901'), NO_EXIT_CODE],
+    ['no message', new InterruptedException(), NO_EXIT_CODE],
+]
+pullFailures.each { String what, Throwable error, String reason ->
+    List got = decide(deps: deps, changed: ['src/app.c'], inRegistry: false, pullError: error)
+    check("deps:, nothing changed, the pull fails with ${what}: built, warning '${reason}'",
+          got == checkedAndBuilt && warnings == ['docker pull failed for ' + IMG + ': ' + reason],
+          "got ${got} and ${warnings}")
+}
 
 println "\n${passed} passed, ${failed} failed"
 if (failed || passed == 0) {
