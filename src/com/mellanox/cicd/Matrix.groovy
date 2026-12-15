@@ -1353,8 +1353,9 @@ String getChangedFilesList(config) {
 }
 
 /**
- * Check if a Docker image exists in the registry without pulling it.
- * Uses podman manifest inspect (fast, fetches manifest only); otherwise falls back to docker pull.
+ * Check if a Docker image exists in the registry.
+ * Tries docker manifest inspect, then podman search --list-tags for a reference that names its
+ * registry host, then docker pull.
  * Returns true if image exists (no build needed), false if missing or check failed.
  */
 def imageExistsInRegistry(String img, config) {
@@ -1366,7 +1367,7 @@ def imageExistsInRegistry(String img, config) {
         config.logger.info("Image found in registry (docker/podman manifest) - ${img}")
         return true
     }
-    config.logger.debug("Podman manifest check failed (rc=${result.rc}), trying podman search")
+    config.logger.debug("Manifest check failed (rc=${result.rc}) - ${img}")
 
     // Try podman search --list-tags if the reference names its registry: podman reads the text before
     // the first '/' as the registry. The tag follows a ':' after the last '/'; an earlier ':' is a port.
@@ -1392,6 +1393,7 @@ def imageExistsInRegistry(String img, config) {
         docker.image(img).pull()
         return true
     } catch (exception) {
+        config.logger.warn("docker pull failed for ${img}: ${exception.message}")
         return false
     }
 }
@@ -1423,7 +1425,6 @@ def buildImage(config, image) {
         }
     }
 
-    // With or without deps:, an image missing from the registry is built.
     if (!need_build && !imageExistsInRegistry(img, config)) {
         config.logger.info("Image NOT found in registry - ${img} - will build ${filename} ...")
         need_build++

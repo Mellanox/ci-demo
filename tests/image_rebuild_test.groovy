@@ -4,6 +4,7 @@
 // with or without `deps:`. A similarly named tag does not count, nor does a
 // tag of another repository: the tag list is read only for a reference that
 // names its registry, port included. A forced rebuild skips the registry check.
+// When the last check, `docker pull`, fails, a warning gives the reason.
 // Run with scripts/run_groovy_tests.sh, or with any Groovy 2.4+ from the
 // repository root (bash and grep on PATH):
 //   groovy tests/image_rebuild_test.groovy [path/to/Matrix.groovy]
@@ -33,11 +34,15 @@ cc.addCompilationCustomizers(imports)
 // The registry holds the images in `registry`: `docker manifest inspect` and
 // `docker pull` find only those. `podman search <term>` lists the tags in
 // `listings[term]`, and the command's own filter runs on that list in bash.
-// Registry checks and docker calls are recorded in `calls`, in order.
+// With `faults.manifest`, `docker manifest inspect` finds nothing. Registry
+// checks and docker calls are recorded in `calls`, in order, and logged
+// warnings in `warnings`.
 Map env = [:]
 Set registry = [] as Set
 Map listings = [:]
+Map faults = [:]
 List calls = []
+List warnings = []
 def binding = new Binding()
 binding.setVariable('env', env)
 binding.setVariable('currentBuild', [result: null])
@@ -47,7 +52,7 @@ binding.setVariable('sh', { Map a ->
     def manifest = script =~ /^docker manifest inspect '([^']*)'$/
     if (manifest.matches()) {
         calls << 'manifest ' + manifest.group(1)
-        return registry.contains(manifest.group(1)) ? 0 : 1
+        return !faults.manifest && registry.contains(manifest.group(1)) ? 0 : 1
     }
     def search = script =~ /^podman search .* '([^']*)' 2> \/dev\/null (\| .*)$/
     if (search.matches()) {
@@ -87,7 +92,7 @@ def logger = new Expando()
 logger.debug = { m -> }
 logger.info = { m -> }
 logger.trace = { level, m -> }
-logger.warn = { m -> }
+logger.warn = { m -> warnings << m.toString() }
 
 int passed = 0
 int failed = 0
@@ -129,7 +134,10 @@ def decide = { Map opts ->
     }
     listings.clear()
     listings.putAll(opts.listings ?: [:])
+    faults.clear()
+    faults.manifest = opts.manifestDown ?: false
     calls.clear()
+    warnings.clear()
     Map image = [name: 'ub24', filename: '.ci/Dockerfile', build_args: '', url: url, deps: opts.deps]
     try {
         matrix.buildImage([logger: logger, cFiles: opts.changed ?: []], image)
@@ -177,6 +185,13 @@ expect('deps:, nothing changed, no registry host in the reference: built without
 expect('deps:, nothing changed, a bare name: built without a tag search',
        decide(deps: deps, changed: ['src/app.c'], url: 'ub24:20261208', listings: ['ub24': ['20261208']]),
        checkedAndBuiltOf('ub24:20261208', null))
+expect('deps:, nothing changed, no manifest, the exact pull finds the image: reused',
+       decide(deps: deps, changed: ['src/app.c'], inRegistry: true, manifestDown: true),
+       ['manifest ' + IMG, 'search ' + REPO, 'pull ' + IMG])
+check('deps:, nothing changed, the exact pull finds the image: no warning', warnings.isEmpty(), "got ${warnings}")
+decide(deps: deps, changed: ['src/app.c'], inRegistry: false)
+check('deps:, nothing changed, the pull fails: a warning gives the image and the reason',
+      warnings == ['docker pull failed for ' + IMG + ': no such image ' + IMG], "got ${warnings}")
 
 println "\n${passed} passed, ${failed} failed"
 if (failed || passed == 0) {
