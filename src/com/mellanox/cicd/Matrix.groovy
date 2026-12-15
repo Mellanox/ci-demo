@@ -1393,7 +1393,10 @@ def imageExistsInRegistry(String img, config) {
         docker.image(img).pull()
         return true
     } catch (exception) {
-        config.logger.warn("docker pull failed for ${img}: ${exception.message}")
+        // Echo only Jenkins's exit status: other exception text can span lines or hold credentials.
+        def msg = exception.message ?: ''
+        def reason = msg.matches(/script returned exit code -?\d{1,10}/) ? 'exit code ' + msg.tokenize(' ').last() : 'error without an exit code'
+        config.logger.warn("docker pull failed for ${img}: ${reason}")
         return false
     }
 }
