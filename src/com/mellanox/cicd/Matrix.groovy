@@ -1334,11 +1334,14 @@ def buildImage(img, filename, extra_args, config, image) {
             customImage.push()
             break
         } catch (Exception e) {
+            // Echo only Jenkins's exit status: other exception text can span lines or hold credentials.
+            def msg = e.message ?: ''
+            def reason = msg.matches(/script returned exit code -?\d{1,10}/) ? 'exit code ' + msg.tokenize(' ').last() : 'error without an exit code'
             if (attempt < maxAttempts) {
-                config.logger.warn("Docker push attempt ${attempt}/${maxAttempts} failed for ${img}: ${e.message}. Retrying...")
+                config.logger.warn("Docker push attempt ${attempt}/${maxAttempts} failed for ${img}: ${reason}. Retrying...")
                 sleep(time: 10, unit: 'SECONDS')
             } else {
-                reportFail('docker push', "Failed to push '${img}' after ${maxAttempts} attempts. Last error: ${e.message}")
+                reportFail('docker push', "Failed to push '${img}' after ${maxAttempts} attempts. Last error: ${reason}")
             }
         }
     }
