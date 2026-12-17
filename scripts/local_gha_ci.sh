@@ -367,28 +367,55 @@ assert_stage_order() {
   return 1
 }
 
-# Assert stage barriers: every "ci-stage-marker[<stage>]" line a step prints must fall
-# between "Starting stage: <stage>" and "Completed stage: <stage>", and every started
-# stage must print at least one marker. Lines before the first "Starting stage:" are
-# skipped because the job echoes the raw YAML (markers included) at start-up.
-# Self-activating: no-op when the log has no markers. Returns non-zero on violation.
+# Assert stage barriers in a Jenkins console log:
+# - stages run one at a time: each "Starting stage: X" is closed by "Completed stage: X"
+#   before the next one starts, and none is left open;
+# - every "ci-stage-marker[<stage>]" line a step prints falls inside its own stage;
+# - when the config prints markers: the log has markers (so a run where every step was
+#   skipped fails), and every stage that ran tasks (Jenkins opened its
+#   "[Pipeline] { (<stage>)" block) printed one. A stage whose steps match no
+#   image/axis opens no block and needs no marker.
+# Lines before the first "Starting stage:" are skipped because the job echoes the raw
+# YAML (markers included) at start-up. No-op for a log without stages from a config
+# without markers. Returns non-zero on violation.
 assert_stage_barrier() {
-  local console_log="$1" label="$2"
-  local report rc=0
+  local conf_file="$1" console_log="$2" label="$3"
+  local report rc=0 expect_markers=0
   if [[ ! -f "${console_log}" ]]; then
     echo "STAGE-BARRIER FAIL ${label}: console log not found (${console_log})"
     return 1
   fi
-  report=$(awk '
+  if grep -q 'ci-stage-marker' "${conf_file}" 2>/dev/null; then
+    expect_markers=1
+  fi
+  report=$(awk -v expect_markers="${expect_markers}" '
+    function stage_name(line) {
+      sub(/.*(Starting|Completed) stage:[[:space:]]*/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      return line
+    }
     /Starting stage:/ {
-      current = $0
-      sub(/.*Starting stage:[[:space:]]*/, "", current)
-      sub(/[[:space:]]+$/, "", current)
-      started[current] = 1
+      name = stage_name($0)
+      if (current != "") {
+        printf "line %d: stage \"%s\" started while stage \"%s\" was still running\n", NR, name, current
+        bad = 1
+      }
+      current = name
       in_stages = 1
       next
     }
-    /Completed stage:/ { current = ""; next }
+    /Completed stage:/ {
+      name = stage_name($0)
+      if (name != current) {
+        printf "line %d: stage \"%s\" completed while stage \"%s\" was running\n", NR, name, (current == "" ? "none" : current)
+        bad = 1
+      }
+      current = ""
+      next
+    }
+    current != "" && index($0, "[Pipeline] { (" current ")") {
+      opened[current] = 1
+    }
     in_stages && match($0, /ci-stage-marker\[[^]]*\]/) {
       marker = substr($0, RSTART + 16, RLENGTH - 17)
       markers++
@@ -399,10 +426,20 @@ assert_stage_barrier() {
       }
     }
     END {
-      if (!markers) exit 2
-      for (s in started) {
-        if (!(s in marked)) { printf "stage \"%s\" printed no marker\n", s; bad = 1 }
+      if (current != "") {
+        printf "stage \"%s\" never completed\n", current
+        bad = 1
       }
+      if (expect_markers) {
+        if (!markers) {
+          print "the config prints ci-stage-marker but the log has none (no step ran)"
+          bad = 1
+        }
+        for (s in opened) {
+          if (!(s in marked)) { printf "stage \"%s\" ran tasks but printed no marker\n", s; bad = 1 }
+        }
+      }
+      if (!bad && !in_stages && !expect_markers) exit 2
       exit bad
     }
   ' "${console_log}") || rc=$?
@@ -699,7 +736,7 @@ for conf in "${conf_files[@]}"; do
       if ! assert_stage_order "${conf_rel}" "${job_output_log}" "${conf_base} TARGET_ARCH=${target_arch}"; then
         fail_count=$((fail_count + 1))
       fi
-      if ! assert_stage_barrier "${job_output_log}" "${conf_base} TARGET_ARCH=${target_arch}"; then
+      if ! assert_stage_barrier "${conf}" "${job_output_log}" "${conf_base} TARGET_ARCH=${target_arch}"; then
         fail_count=$((fail_count + 1))
       fi
     fi
