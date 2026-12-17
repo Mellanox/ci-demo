@@ -227,7 +227,9 @@ while running the work inside each phase in parallel.
 Behavior:
 
 - Stage names are collected from the `stage` field of each step, in the order they
-  first appear. Steps without a `stage` fall into a stage named `default`.
+  first appear. Steps with the same `stage` do not have to be next to each other in
+  the file: they all run in that stage, at the position where its name first appears.
+- A step with a missing or empty `stage` belongs to a stage named `default`.
 - Stages execute sequentially in that first-seen order; every task in a stage
   finishes before the next stage starts (each is rendered as a Jenkins stage block).
 - Within a stage, tasks for all matching images/agents run in parallel (subject to
@@ -236,6 +238,17 @@ Behavior:
 - Stage grouping only takes effect when more than one distinct stage is present. If
   every step resolves to the same stage (for example when none define `stage`), all
   tasks run together in parallel, as before.
+- Every stage starts from a clean workspace: each image/axis gets a new pod (Kubernetes)
+  or a cleaned agent workspace, and only the source checkout is restored. Files created
+  by an earlier stage are not there; see [Passing files between stages](#passing-files-between-stages).
+- A failed stage stops the pipeline: later stages do not run for any image or axis, even
+  with `failFast: false`. `failFast` only controls whether the other tasks of the failing
+  stage are aborted early.
+
+If any step sets `stage`, set it on every step. Steps without `stage` all go to the
+`default` stage, which runs where the first of them appears. For example, with steps
+`setup` (no stage), `build` (stage `build`), `test` (stage `test`) and `cleanup` (no stage),
+the stages are `default`, `build`, `test`, so `cleanup` runs together with `setup`, before `build`.
 
 ```yaml
 steps:
@@ -255,6 +268,43 @@ steps:
 
 Here `build` runs first (its two steps run in order on each image, with images running in parallel), then `test`,
 then `publish`. See `.ci/examples/job_matrix_stages.yaml` for a complete example.
+
+### Passing files between stages
+
+There is no dedicated YAML key for this yet. Use the Jenkins `stash`/`unstash` steps through
+the `groovy` action module, which runs the step's `run` text as pipeline code:
+
+```yaml
+steps:
+  - name: Build
+    stage: build
+    run: make
+  - name: Save build output
+    stage: build
+    shell: action
+    module: groovy
+    run: |
+      stash name: "out-${env.arch}-${env.name}-${env.axis_index}", includes: 'build/**'
+  - name: Restore build output
+    stage: test
+    shell: action
+    module: groovy
+    run: |
+      unstash "out-${env.arch}-${env.name}-${env.axis_index}"
+  - name: Test
+    stage: test
+    run: make check
+```
+
+- The stash name must be unique per image/axis, otherwise parallel tasks overwrite each
+  other's stash. Axis values are available as `env.<key>` (for example `env.arch`,
+  `env.name`, `env.axis_index`).
+- Give the stash and unstash steps the same `containerSelector`/`agentSelector`, so they
+  run on the same images.
+- Stashed files go through the Jenkins controller; keep them small.
+- The `groovy` module lives in `vars/`, so this works only when ci-demo is loaded as a
+  shared library (`@Library`, see `.ci/Jenkinsfile.shlib`), not when `Matrix.groovy` is
+  loaded with `load()`.
 
 ## Validation
 

@@ -8,9 +8,10 @@ runs_on_dockers:
   - {name: 'ubuntu2204', url: 'ubuntu:22.04', arch: 'x86_64'}
   - {name: 'rhel9', url: 'redhat/ubi9', arch: 'x86_64'}
 
-# Steps with the same 'stage' value are grouped and run in parallel
-# under a single Jenkins stage block. Steps without 'stage' are
-# grouped into a 'default' stage and also run in parallel together.
+# Stages run one after another, in the order each 'stage' name first appears.
+# Within a stage the images run in parallel; on each image the stage's steps
+# run in file order unless a step sets 'parallel: true'.
+# When using 'stage', set it on every step (see USERGUIDE.md "Stages").
 
 steps:
   - name: Build lib

@@ -33,32 +33,39 @@ matrix:
     arch:
       - x86_64
       - aarch64
+    delay:
+      - 0
+      - 20
   include:
     - {arch: '${TARGET_ARCH}'}
 
 # Steps are grouped into Jenkins stages via the 'stage' field.
-# Stages run sequentially in the order they first appear (build -> test -> publish),
-# and steps within a stage run together in that stage block.
+# Stages run sequentially in the order they first appear (build -> test -> publish).
+# Every step prints "ci-stage-marker[<stage>]"; scripts/local_gha_ci.sh fails the run
+# if a marker shows up outside its own stage. The 'delay' axis makes one task per
+# stage slow, so a task starting the next stage early would print its marker too soon.
 steps:
   - name: Build lib
     stage: build
-    run: echo "building lib for ${arch}"
+    run: |
+      sleep "${delay}"
+      echo "ci-stage-marker[build] building lib for ${arch} delay=${delay}"
 
   - name: Build tools
     stage: build
-    run: echo "building tools for ${arch}"
+    run: echo "ci-stage-marker[build] building tools for ${arch} delay=${delay}"
 
   - name: Unit tests
     stage: test
-    run: echo "running unit tests for ${arch}"
+    run: echo "ci-stage-marker[test] running unit tests for ${arch} delay=${delay}"
 
   - name: Integration tests
     stage: test
-    run: echo "running integration tests for ${arch}"
+    run: echo "ci-stage-marker[test] running integration tests for ${arch} delay=${delay}"
 
   - name: Publish
     stage: publish
-    run: echo "publishing artifacts for ${arch}"
+    run: echo "ci-stage-marker[publish] publishing artifacts for ${arch} delay=${delay}"
 
 pipeline_start:
   run: echo "pipeline_start for ${job}"

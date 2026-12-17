@@ -1098,10 +1098,10 @@ def runAgent(image, config, branchName=null, axis=null, Closure func, runInDocke
 }
 
 
-Map getTasks(axes, image, config, include, exclude, stageName=null) {
+Map getTasks(axes, image, config, include, exclude, steps=config.steps) {
 
 
-    config.logger.trace(3, "getTasks() --> image=" + image + " stage=" + stageName)
+    config.logger.trace(3, "getTasks() --> image=" + image)
 
     int serialNum = 1
     Map tasks = [:]
@@ -1127,8 +1127,7 @@ Map getTasks(axes, image, config, include, exclude, stageName=null) {
             continue
         }
 
-        def stepsToCheck = stageName ? getStepsForStage(config, stageName) : config.steps
-        if (!stepsToCheck) {
+        if (!steps) {
             continue
         }
 
@@ -1142,8 +1141,8 @@ Map getTasks(axes, image, config, include, exclude, stageName=null) {
         def branchName = resolveTemplate(axis, tmpl, config)
 
         def canSkip = true
-        for (int j = 0; j < stepsToCheck.size(); j++) {
-            def oneStep = stepsToCheck[j]
+        for (int j = 0; j < steps.size(); j++) {
+            def oneStep = steps[j]
             if (!check_skip_stage(image, config, branchName, oneStep, axis)) {
                 canSkip = false
                 break
@@ -1167,7 +1166,6 @@ Map getTasks(axes, image, config, include, exclude, stageName=null) {
         }
 
         config.logger.trace(5, "task name " + branchName)
-        def taskSteps = stepsToCheck
         tasks[branchName] = { ->
             withEnv(axisEnv) {
                 if ((config.get("kubernetes") == null) &&
@@ -1182,11 +1180,11 @@ Map getTasks(axes, image, config, include, exclude, stageName=null) {
                         runBareMetal = false
                     }
                     def callback = {pimage, pconfig, pname, paxis, pruntime ->
-                        runSteps(pimage, pconfig, pname, paxis, taskSteps, pruntime)
+                        runSteps(pimage, pconfig, pname, paxis, steps, pruntime)
                     }
                     runAgent(image, config, branchName, axis, callback, runBareMetal)
                 } else {
-                    runK8(image, branchName, config, axis, taskSteps)
+                    runK8(image, branchName, config, axis, steps)
                 }
             }
         }
@@ -1216,31 +1214,27 @@ def resolveIncludeExcludeTemplates(filters, config) {
     return resolvedFilters
 }
 
+// A step with a missing, null or empty `stage` belongs to the "default" stage.
+@NonCPS
+def getStepStage(step) {
+    return step.stage ?: "default"
+}
+
+// Stage names in the order they first appear in the steps list.
 @NonCPS
 def getUniqueStages(config) {
-    // generate a uniq list of stages from the steps, if no stage is defined, add a default stage
-    def stages = config.steps.collect { it.stage ?: "default" }.unique()
-    return stages
+    return (config.steps ?: []).collect { getStepStage(it) }.unique()
 }
 
+@NonCPS
 def getStepsForStage(config, stageName) {
-    // generate a list of steps for a given stage
-    def stageSteps = []
-    if (config.steps) {
-        for (step in config.steps) {
-            def stepStage = step.get("stage", "default")
-            if (stepStage == stageName) {
-                stageSteps.add(step)
-            }
-        }
-    }
-    return stageSteps
+    return (config.steps ?: []).findAll { getStepStage(it) == stageName }
 }
 
-def getMatrixTasks(image, config, stageName=null) {
+def getMatrixTasks(image, config, steps=config.steps) {
 
     def include = [], exclude = [], axes = []
-    config.logger.debug("getMatrixTasks() --> image=" + image + " stage=" + stageName)
+    config.logger.debug("getMatrixTasks() --> image=" + image)
 
     if (config.get("matrix")) {
         axes = getMatrixAxes(config.matrix.axes).findAll()
@@ -1260,7 +1254,26 @@ def getMatrixTasks(image, config, stageName=null) {
                             exclude.size() +
                             "] = " + exclude
                             )
-    return getTasks(axes, image, config, include, exclude, stageName)
+    return getTasks(axes, image, config, include, exclude, steps)
+}
+
+def collectMatrixTasks(config, arch_distro_map, steps=config.steps) {
+    def tasks = [:]
+    for (def entry in entrySet(arch_distro_map)) {
+        def images = entry.value
+        for (int j=0; j<images.size(); j++) {
+            tasks += getMatrixTasks(images[j], config, steps)
+        }
+    }
+    if (config.runs_on_agents) {
+        for (int a=0; a<config.runs_on_agents.size();a++) {
+            def image = config.runs_on_agents[a]
+            image.name = image.nodeLabel
+            image.arch = 'x86_64'
+            tasks += getMatrixTasks(image, config, steps)
+        }
+    }
+    return tasks
 }
 
 def buildImage(img, filename, extra_args, config, image) {
@@ -1697,7 +1710,6 @@ def startPipeline(String label) {
             } else {
                 file_path = file.path
             }
-            def branches = [:]
             def config = loadConfigFile(file_path, logger)
             logger.info("New Job: '" + config.job + "'' file: " + file_path)
 
@@ -1764,17 +1776,13 @@ def startPipeline(String label) {
                             }
                         }
                     }
-                    branches += getMatrixTasks(image, config)
                 }
             }
 
-            if (config.runs_on_agents) {
-                for (int a=0; a<config.runs_on_agents.size();a++) {
-                    image = config.runs_on_agents[a]
-                    image.name = image.nodeLabel
-                    image.arch = 'x86_64'
-                    branches += getMatrixTasks(image, config)
-                }
+            def stages = getUniqueStages(config)
+            def branches = [:]
+            if (stages.size() <= 1) {
+                branches = collectMatrixTasks(config, arch_distro_map)
             }
 
             try {
@@ -1793,41 +1801,16 @@ def startPipeline(String label) {
                             }
                         }
 
-                        // Get unique stages and execute sequentially
-                        def stages = getUniqueStages(config)
                         if (stages.size() > 1) {
                             config.logger.debug("Unique stages identified: " + stages)
                             for (stageName in stages) {
                                 config.logger.info("Starting stage: ${stageName}")
-
-                                def stageBranches = [:]
-
-                                for (def entry in entrySet(arch_distro_map)) {
-                                    def images = entry.value
-                                    for (int j=0; j<images.size(); j++) {
-                                        def image = images[j]
-                                        stageBranches += getMatrixTasks(image, config, stageName)
-                                    }
-                                }
-                                
-                                if (config.runs_on_agents) {
-                                    for (int a=0; a<config.runs_on_agents.size();a++) {
-                                        def image = config.runs_on_agents[a]
-                                        image.name = image.nodeLabel
-                                        image.arch = 'x86_64'
-                                        stageBranches += getMatrixTasks(image, config, stageName)
-                                    }
-                                }
-                                
-                                // Run all tasks for this stage in parallel
-                                if (stageBranches.size() > 0) {
-                                    run_parallel_in_chunks(config, stageBranches, bSize, stageName)
-                                }
-                                
+                                def stageBranches = collectMatrixTasks(config, arch_distro_map, getStepsForStage(config, stageName))
+                                run_parallel_in_chunks(config, stageBranches, bSize, stageName)
                                 config.logger.info("Completed stage: ${stageName}")
                             }
                         } else {
-                            // Fallback if no stages defined
+                            // one stage: keep pre-stage behavior
                             run_parallel_in_chunks(config, branches, bSize)
                         }
                     }

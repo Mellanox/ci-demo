@@ -313,27 +313,29 @@ save_jenkins_artifacts() {
   docker logs "${JENKINS_NAME}" > "${LOG_DIR}/${prefix}.jenkins-container.log" 2>&1 || true
 }
 
-# Extract declared stage names from a matrix YAML in first-appearance order (deduped).
+# Print the stages Matrix.groovy runs for a matrix YAML (path inside the Jenkins
+# container), using the same rule as getStepStage/getUniqueStages: first-seen order,
+# a missing or empty stage counts as "default". The validator Python ships PyYAML.
 extract_declared_stages() {
   local file="$1"
-  awk '
-    /^[[:space:]]*stage:[[:space:]]*/ {
-      line=$0
-      sub(/^[[:space:]]*stage:[[:space:]]*/, "", line)
-      sub(/[[:space:]]*(#.*)?$/, "", line)
-      gsub(/["'\'']/, "", line)
-      if (line != "" && !(line in seen)) { seen[line]=1; order[++n]=line }
-    }
-    END { for (i=1;i<=n;i++) print order[i] }
-  ' "${file}"
+  docker exec "${JENKINS_NAME}" "${validator_python}" -c '
+import sys, yaml
+with open(sys.argv[1]) as f:
+    steps = (yaml.safe_load(f) or {}).get("steps") or []
+stages = []
+for step in steps:
+    stage = step.get("stage") or "default"
+    if stage not in stages:
+        stages.append(stage)
+print("\n".join(str(s) for s in stages))
+' "${file}"
 }
 
 # Extract stage names in the order they were entered from a Jenkins console log (deduped).
 extract_console_stages() {
   local logf="$1"
   grep -a 'Starting stage:' "${logf}" 2>/dev/null \
-    | sed -E 's/.*Starting stage:[[:space:]]*//' \
-    | sed -E 's/[^A-Za-z0-9_.-].*$//' \
+    | sed -E 's/.*Starting stage:[[:space:]]*//; s/[[:space:]]+$//' \
     | awk 'NF && !seen[$0]++'
 }
 
@@ -342,7 +344,10 @@ extract_console_stages() {
 assert_stage_order() {
   local conf_file="$1" console_log="$2" label="$3"
   local expected actual nstages
-  expected=$(extract_declared_stages "${conf_file}")
+  if ! expected=$(extract_declared_stages "${conf_file}"); then
+    echo "STAGE-ORDER FAIL ${label}: cannot read stages from ${conf_file}"
+    return 1
+  fi
   nstages=$(printf '%s\n' "${expected}" | awk 'NF' | wc -l | tr -d ' ')
   if [[ "${nstages}" -lt 2 ]]; then
     return 0
@@ -359,6 +364,57 @@ assert_stage_order() {
   echo "STAGE-ORDER FAIL ${label}"
   echo "  expected: $(printf '%s' "${expected}" | tr '\n' ' ')"
   echo "  actual:   $(printf '%s' "${actual}" | tr '\n' ' ')"
+  return 1
+}
+
+# Assert stage barriers: every "ci-stage-marker[<stage>]" line a step prints must fall
+# between "Starting stage: <stage>" and "Completed stage: <stage>", and every started
+# stage must print at least one marker. Lines before the first "Starting stage:" are
+# skipped because the job echoes the raw YAML (markers included) at start-up.
+# Self-activating: no-op when the log has no markers. Returns non-zero on violation.
+assert_stage_barrier() {
+  local console_log="$1" label="$2"
+  local report rc=0
+  if [[ ! -f "${console_log}" ]]; then
+    echo "STAGE-BARRIER FAIL ${label}: console log not found (${console_log})"
+    return 1
+  fi
+  report=$(awk '
+    /Starting stage:/ {
+      current = $0
+      sub(/.*Starting stage:[[:space:]]*/, "", current)
+      sub(/[[:space:]]+$/, "", current)
+      started[current] = 1
+      in_stages = 1
+      next
+    }
+    /Completed stage:/ { current = ""; next }
+    in_stages && match($0, /ci-stage-marker\[[^]]*\]/) {
+      marker = substr($0, RSTART + 16, RLENGTH - 17)
+      markers++
+      marked[marker] = 1
+      if (marker != current) {
+        printf "line %d: marker of stage \"%s\" printed while stage \"%s\" was running\n", NR, marker, (current == "" ? "none" : current)
+        bad = 1
+      }
+    }
+    END {
+      if (!markers) exit 2
+      for (s in started) {
+        if (!(s in marked)) { printf "stage \"%s\" printed no marker\n", s; bad = 1 }
+      }
+      exit bad
+    }
+  ' "${console_log}") || rc=$?
+  if [[ "${rc}" -eq 2 ]]; then
+    return 0
+  fi
+  if [[ "${rc}" -eq 0 ]]; then
+    echo "STAGE-BARRIER PASS ${label}"
+    return 0
+  fi
+  echo "STAGE-BARRIER FAIL ${label}"
+  printf '%s\n' "${report}" | sed 's/^/  /'
   return 1
 }
 
@@ -640,7 +696,10 @@ for conf in "${conf_files[@]}"; do
       fail_count=$((fail_count + 1))
     else
       echo "PASS ${conf_rel} TARGET_ARCH=${target_arch}"
-      if ! assert_stage_order "${conf}" "${job_output_log}" "${conf_base} TARGET_ARCH=${target_arch}"; then
+      if ! assert_stage_order "${conf_rel}" "${job_output_log}" "${conf_base} TARGET_ARCH=${target_arch}"; then
+        fail_count=$((fail_count + 1))
+      fi
+      if ! assert_stage_barrier "${job_output_log}" "${conf_base} TARGET_ARCH=${target_arch}"; then
         fail_count=$((fail_count + 1))
       fi
     fi
