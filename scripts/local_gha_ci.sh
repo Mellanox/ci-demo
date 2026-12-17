@@ -22,6 +22,8 @@ JENKINS_K8S_DNS_NAME=${JENKINS_K8S_DNS_NAME:-${JENKINS_NETWORK_ALIAS}.default.sv
 KEEP_JENKINS=${KEEP_JENKINS:-true}
 
 CI_K8_FILE=${CI_K8_FILE:-.ci/job_matrix_gha_k8.yaml}
+# Accept one or more config files (space/comma separated). Falls back to CI_K8_FILE.
+CI_K8_FILES=${CI_K8_FILES:-${CI_K8_FILE}}
 TARGET_ARCHES=${TARGET_ARCHES:-${TARGET_ARCH:-}}
 SKIP_REGEX=${SKIP_REGEX:-}
 AGENT_EXECUTORS=${AGENT_EXECUTORS:-8}
@@ -119,12 +121,22 @@ fi
 
 mkdir -p "${LOG_DIR}"
 
-echo "[1/9] Using static workflow config ${CI_K8_FILE}"
-if [[ ! -f "${CI_K8_FILE}" ]]; then
-  echo "ERROR: Config file not found: ${CI_K8_FILE}" >&2
+conf_files=()
+while IFS= read -r conf; do
+  [[ -n "${conf}" ]] && conf_files+=("${conf}")
+done < <(echo "${CI_K8_FILES}" | tr ', ' '\n' | awk 'NF')
+if [[ "${#conf_files[@]}" -eq 0 ]]; then
+  echo "ERROR: No config files specified (set CI_K8_FILES or CI_K8_FILE)" >&2
   exit 1
 fi
-conf_files=("${CI_K8_FILE}")
+
+echo "[1/9] Using static workflow config(s): ${conf_files[*]}"
+for conf in "${conf_files[@]}"; do
+  if [[ ! -f "${conf}" ]]; then
+    echo "ERROR: Config file not found: ${conf}" >&2
+    exit 1
+  fi
+done
 
 target_arch_list=()
 while IFS= read -r arch; do
@@ -288,8 +300,8 @@ jenkins_script() {
 save_jenkins_artifacts() {
   local prefix="$1"
   local build_number
-  build_number=$(docker exec "${JENKINS_NAME}" sh -lc "curl -sf http://localhost:8080/job/ci-demo/lastBuild/api/json" 2>/dev/null \
-    | sed -n 's/.*"number":[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n1 || true)
+  build_number=$(docker exec "${JENKINS_NAME}" sh -lc "curl -sf 'http://localhost:8080/job/ci-demo/lastBuild/api/json?tree=number'" 2>/dev/null \
+    | grep -o '"number":[[:space:]]*[0-9][0-9]*' | grep -o '[0-9][0-9]*' | head -n1 || true)
 
   if [[ -n "${build_number}" ]]; then
     docker exec "${JENKINS_NAME}" sh -lc "curl -sf http://localhost:8080/job/ci-demo/${build_number}/consoleText" > "${LOG_DIR}/${prefix}.jenkins-console.log" 2>/dev/null || true
@@ -299,6 +311,148 @@ save_jenkins_artifacts() {
   fi
 
   docker logs "${JENKINS_NAME}" > "${LOG_DIR}/${prefix}.jenkins-container.log" 2>&1 || true
+}
+
+# Print the stages Matrix.groovy runs for a matrix YAML (path inside the Jenkins
+# container), using the same rule as getStepStage/getUniqueStages: first-seen order,
+# a missing or empty stage counts as "default". The validator Python ships PyYAML.
+extract_declared_stages() {
+  local file="$1"
+  docker exec "${JENKINS_NAME}" "${validator_python}" -c '
+import sys, yaml
+with open(sys.argv[1]) as f:
+    steps = (yaml.safe_load(f) or {}).get("steps") or []
+stages = []
+for step in steps:
+    stage = step.get("stage") or "default"
+    if stage not in stages:
+        stages.append(stage)
+print("\n".join(str(s) for s in stages))
+' "${file}"
+}
+
+# Extract stage names in the order they were entered from a Jenkins console log (deduped).
+extract_console_stages() {
+  local logf="$1"
+  grep -a 'Starting stage:' "${logf}" 2>/dev/null \
+    | sed -E 's/.*Starting stage:[[:space:]]*//; s/[[:space:]]+$//' \
+    | awk 'NF && !seen[$0]++'
+}
+
+# Assert stages ran sequentially in declared order. Self-activating: no-op unless
+# the config declares >= 2 stages. Returns non-zero on mismatch.
+assert_stage_order() {
+  local conf_file="$1" console_log="$2" label="$3"
+  local expected actual nstages
+  if ! expected=$(extract_declared_stages "${conf_file}"); then
+    echo "STAGE-ORDER FAIL ${label}: cannot read stages from ${conf_file}"
+    return 1
+  fi
+  nstages=$(printf '%s\n' "${expected}" | awk 'NF' | wc -l | tr -d ' ')
+  if [[ "${nstages}" -lt 2 ]]; then
+    return 0
+  fi
+  if [[ ! -f "${console_log}" ]]; then
+    echo "STAGE-ORDER FAIL ${label}: console log not found (${console_log})"
+    return 1
+  fi
+  actual=$(extract_console_stages "${console_log}")
+  if [[ "${expected}" == "${actual}" ]]; then
+    echo "STAGE-ORDER PASS ${label}: $(printf '%s' "${expected}" | tr '\n' ' ')"
+    return 0
+  fi
+  echo "STAGE-ORDER FAIL ${label}"
+  echo "  expected: $(printf '%s' "${expected}" | tr '\n' ' ')"
+  echo "  actual:   $(printf '%s' "${actual}" | tr '\n' ' ')"
+  return 1
+}
+
+# Assert stage barriers in a Jenkins console log:
+# - stages run one at a time: each "Starting stage: X" is closed by "Completed stage: X"
+#   before the next one starts, and none is left open;
+# - every "ci-stage-marker[<stage>]" line a step prints falls inside its own stage;
+# - when the config prints markers: the log has markers (so a run where every step was
+#   skipped fails), and every stage that ran tasks (Jenkins opened its
+#   "[Pipeline] { (<stage>)" block) printed one. A stage whose steps match no
+#   image/axis opens no block and needs no marker.
+# Lines before the first "Starting stage:" are skipped because the job echoes the raw
+# YAML (markers included) at start-up. No-op for a log without stages from a config
+# without markers. Returns non-zero on violation.
+assert_stage_barrier() {
+  local conf_file="$1" console_log="$2" label="$3"
+  local report rc=0 expect_markers=0
+  if [[ ! -f "${console_log}" ]]; then
+    echo "STAGE-BARRIER FAIL ${label}: console log not found (${console_log})"
+    return 1
+  fi
+  if grep -q 'ci-stage-marker' "${conf_file}" 2>/dev/null; then
+    expect_markers=1
+  fi
+  report=$(awk -v expect_markers="${expect_markers}" '
+    function stage_name(line) {
+      sub(/.*(Starting|Completed) stage:[[:space:]]*/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      return line
+    }
+    /Starting stage:/ {
+      name = stage_name($0)
+      if (current != "") {
+        printf "line %d: stage \"%s\" started while stage \"%s\" was still running\n", NR, name, current
+        bad = 1
+      }
+      current = name
+      in_stages = 1
+      next
+    }
+    /Completed stage:/ {
+      name = stage_name($0)
+      if (name != current) {
+        printf "line %d: stage \"%s\" completed while stage \"%s\" was running\n", NR, name, (current == "" ? "none" : current)
+        bad = 1
+      }
+      current = ""
+      next
+    }
+    current != "" && index($0, "[Pipeline] { (" current ")") {
+      opened[current] = 1
+    }
+    in_stages && match($0, /ci-stage-marker\[[^]]*\]/) {
+      marker = substr($0, RSTART + 16, RLENGTH - 17)
+      markers++
+      marked[marker] = 1
+      if (marker != current) {
+        printf "line %d: marker of stage \"%s\" printed while stage \"%s\" was running\n", NR, marker, (current == "" ? "none" : current)
+        bad = 1
+      }
+    }
+    END {
+      if (current != "") {
+        printf "stage \"%s\" never completed\n", current
+        bad = 1
+      }
+      if (expect_markers) {
+        if (!markers) {
+          print "the config prints ci-stage-marker but the log has none (no step ran)"
+          bad = 1
+        }
+        for (s in opened) {
+          if (!(s in marked)) { printf "stage \"%s\" ran tasks but printed no marker\n", s; bad = 1 }
+        }
+      }
+      if (!bad && !in_stages && !expect_markers) exit 2
+      exit bad
+    }
+  ' "${console_log}") || rc=$?
+  if [[ "${rc}" -eq 2 ]]; then
+    return 0
+  fi
+  if [[ "${rc}" -eq 0 ]]; then
+    echo "STAGE-BARRIER PASS ${label}"
+    return 0
+  fi
+  echo "STAGE-BARRIER FAIL ${label}"
+  printf '%s\n' "${report}" | sed 's/^/  /'
+  return 1
 }
 
 echo "Waiting for Jenkins CLI readiness"
@@ -579,6 +733,12 @@ for conf in "${conf_files[@]}"; do
       fail_count=$((fail_count + 1))
     else
       echo "PASS ${conf_rel} TARGET_ARCH=${target_arch}"
+      if ! assert_stage_order "${conf_rel}" "${job_output_log}" "${conf_base} TARGET_ARCH=${target_arch}"; then
+        fail_count=$((fail_count + 1))
+      fi
+      if ! assert_stage_barrier "${conf}" "${job_output_log}" "${conf_base} TARGET_ARCH=${target_arch}"; then
+        fail_count=$((fail_count + 1))
+      fi
     fi
   done
 done
