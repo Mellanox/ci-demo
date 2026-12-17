@@ -64,6 +64,23 @@ def entrySet(m) {
 }
 
 
+// True when the build is aborted: by a user, by a script with no cause, or by its upstream build being
+// cancelled. timeout(), parallel failFast and a lost agent throw the same exception with other causes.
+// Classes are matched by name, as not every Jenkins has the plugins that define them.
+@NonCPS
+boolean isBuildAbort(e) {
+    def c = e?.getClass()
+    while (c != null && c.getName() != 'org.jenkinsci.plugins.workflow.steps.FlowInterruptedException') {
+        c = c.getSuperclass()
+    }
+    if (c == null || !e.isActualInterruption()) {
+        return false
+    }
+    def abortCauses = ['jenkins.model.CauseOfInterruption$UserInterruption',
+                       'org.jenkinsci.plugins.workflow.support.steps.build.BuildTriggerCancelledCause']
+    return e.causes.every { abortCauses.contains(it.getClass().getName()) }
+}
+
 def run_shell(cmd, title, retOut=false, timeout_minutes=null) {
     def text = ""
     def rc
@@ -87,6 +104,9 @@ def run_shell(cmd, title, retOut=false, timeout_minutes=null) {
             }
         }
     } catch (e) {
+        if (isBuildAbort(e)) {
+            throw e
+        }
         err = e
         org.codehaus.groovy.runtime.StackTraceUtils.printSanitizedStackTrace(e)
     }
@@ -108,22 +128,39 @@ def run_step_shell(image, cmd, title, oneStep, config, axis=null) {
     def timeout_minutes = getConfigVal(config, ['timeout'], null, true, oneStep, true)
 
     withEnv(vars) {
-        def ret = run_shell(cmd, title, false, timeout_minutes)
+        def ret
+        def abort = null
+        try {
+            ret = run_shell(cmd, title, false, timeout_minutes)
+        } catch (e) {
+            // run_shell throws only when the build is aborted
+            abort = e
+            ret = ['text': '', 'rc': null, 'exception': e]
+        }
 
         config.logger.trace(2, "run_step_shell ${title}: rc=${ret.rc}, err=${ret.exception}")
 
-        if (ret.rc != 0) {
-            if (oneStep["onfail"] != null) {
-                run_shell(oneStep.onfail, "onfail command for ${title}")
+        // An abort can also arrive during onfail or always; the finally blocks still run the rest.
+        try {
+            try {
+                if (ret.rc != 0) {
+                    if (oneStep["onfail"] != null) {
+                        run_shell(oneStep.onfail, "onfail command for ${title}")
+                    }
+                }
+            } finally {
+                if (oneStep["always"] != null) {
+                    run_shell(oneStep.always, "always command for ${title}")
+                }
             }
+        } finally {
+            attachResults(config, oneStep, ret)
+            attachHTML(axis ?: image, config, oneStep)
         }
 
-        if (oneStep["always"] != null) {
-            run_shell(oneStep.always, "always command for ${title}")
+        if (abort != null) {
+            throw abort
         }
-
-        attachResults(config, oneStep, ret)
-        attachHTML(axis ?: image, config, oneStep)
 
         if (ret.rc != 0) {
             def msg = "Step ${title} failed with exit code=${ret.rc}"
@@ -1429,6 +1466,9 @@ def imageExistsInRegistry(String img, config) {
         docker.image(img).pull()
         return true
     } catch (exception) {
+        if (isBuildAbort(exception)) {
+            throw exception
+        }
         // Echo only Jenkins's exit status: other exception text can span lines or hold credentials.
         def msg = exception.message ?: ''
         def reason = msg.matches(/script returned exit code -?\d{1,10}/) ? 'exit code ' + msg.tokenize(' ').last() : 'error without an exit code'
