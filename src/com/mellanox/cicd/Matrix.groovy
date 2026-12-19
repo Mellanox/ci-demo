@@ -1383,8 +1383,22 @@ Boolean isMergeBaseMissing(a, b) {
     return run_shell("git merge-base ${a} ${b}", 'Checking for a merge base').rc == 1
 }
 
+// What the PR's merge commit changes in its first parent, the target: it needs
+// no merge base. Returns null when HEAD is not the PR's merge commit, or when
+// its parents are not in the clone.
+List getPrMergeChangedFiles(config, sha) {
+    def isPrMerge = 'p2=$(git rev-parse -q --verify "HEAD^2^{commit}") && ' +
+        'head=$(git rev-parse -q --verify "' + sha + '^{commit}") && ' +
+        'test "$p2" = "$head" && git rev-parse -q --verify "HEAD^1^{commit}" > /dev/null'
+    if (run_shell(isPrMerge, 'Checking for a PR merge commit').rc != 0) {
+        return null
+    }
+    return tryFindChangedList(config, 'git diff --name-only HEAD^1 HEAD')
+}
+
 // Returns the files this build changes, or null when they cannot be known: a
-// PR whose clone does not reach a merge base, or a branch build with no diff.
+// branch build with no diff, or a PR whose clone does not reach a merge base
+// and whose HEAD is not its merge commit with both parents in the clone.
 List getChangedFilesList(config) {
 
     def logger = config.get("logger")
@@ -1408,6 +1422,10 @@ List getChangedFilesList(config) {
         def sha = "HEAD"
         if (isEnvVarSet(env.ghprbActualCommit)) {
             sha = env.ghprbActualCommit
+            def mergeFiles = getPrMergeChangedFiles(config, sha)
+            if (mergeFiles != null) {
+                return mergeFiles
+            }
         }
 
         // A...B diffs B against the merge base: a branch that is behind its

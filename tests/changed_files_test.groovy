@@ -302,6 +302,75 @@ try {
              [GIT_COMMIT: P1, GIT_PREV_COMMIT: gone], null, [exists: 'build'])
     scenario('shallow clone, branch build without a previous build', shallow, P1,
              [:], null, [exists: 'build'])
+
+    // GitHub-style PR refs: master has G[0] to G[12], and G[1] and G[11]
+    // change the image. PR 1 forks at G[0]; PR 2 forks at G[0] and merges
+    // G[6]; PR 3 forks at G[10] and makes G[11]'s image change.
+    File pulls = new File(root, 'pulls')
+    pulls.mkdirs()
+    git(pulls, 'init', '-q')
+    List G = [commit(pulls, ['.ci/Dockerfile': 'FROM ubuntu:22.04\n', '.ci/install.sh': 'echo v1\n',
+                             'src/app.c': 'int main(void) { return 0; }\n',
+                             'src/lib.c': 'int lib(void) { return 0; }\n'], 'base')]
+    def advance = { int to ->
+        git(pulls, 'checkout', '-q', 'master')
+        while (G.size() <= to) {
+            int i = G.size()
+            Map change = i == 1 ? ['.ci/Dockerfile': 'FROM ubuntu:24.04\n'] :
+                         i == 11 ? ['.ci/Dockerfile': 'FROM ubuntu:24.04\nRUN true\n'] :
+                         ['src/lib.c': "int lib(void) { return ${i}; }\n".toString()]
+            G << commit(pulls, change, "target ${i}".toString())
+        }
+    }
+    git(pulls, 'checkout', '-q', '-b', 'pr1', G[0])
+    String F1 = commit(pulls, ['src/app.c': 'int main(void) { return 1; }\n'], 'PR 1: code change')
+    git(pulls, 'checkout', '-q', '-b', 'pr2', G[0])
+    commit(pulls, ['src/app.c': 'int main(void) { return 2; }\n'], 'PR 2: code change')
+    advance(6)
+    git(pulls, 'checkout', '-q', 'pr2')
+    git(pulls, 'merge', '-q', '--no-ff', '-m', 'PR 2: merge the target', G[6])
+    String S2 = git(pulls, 'rev-parse', 'HEAD')
+    advance(10)
+    git(pulls, 'checkout', '-q', '-b', 'pr3', G[10])
+    String D1 = commit(pulls, ['.ci/Dockerfile': 'FROM ubuntu:24.04\nRUN true\n'], 'PR 3: image change')
+    advance(12)
+    // refs/pull/N/merge: the target's tip merged with the PR head.
+    Map merges = [:]
+    [1: F1, 2: S2, 3: D1].each { n, h ->
+        git(pulls, 'checkout', '-q', '--detach', G[12])
+        git(pulls, 'merge', '-q', '--no-ff', '-m', "Merge PR ${n}".toString(), h)
+        merges[n] = git(pulls, 'rev-parse', 'HEAD')
+        git(pulls, 'update-ref', "refs/pull/${n}/head".toString(), h)
+        git(pulls, 'update-ref', "refs/pull/${n}/merge".toString(), merges[n])
+    }
+    git(pulls, 'checkout', '-q', 'master')
+
+    // A PR builder job's clone: one fetch of its refspecs at a depth.
+    def prClone = { String name, int depth, List refspecs ->
+        File dir = new File(root, name)
+        dir.mkdirs()
+        git(dir, 'init', '-q')
+        git(dir, 'remote', 'add', 'origin', 'file://' + pulls.absolutePath)
+        git(dir, (['fetch', '-q', '--depth', depth.toString(), 'origin'] + refspecs) as String[])
+        return dir
+    }
+    def withTarget = { int n ->
+        ["+refs/pull/${n}/*:refs/remotes/origin/pr/${n}/*".toString(), '+refs/heads/master:refs/remotes/origin/master']
+    }
+
+    // PR builds of the merge commit list what it changes in the target, its
+    // first parent, with or without a merge base in the clone.
+    scenario('PR builder clone, merge commit of a PR 12 commits behind its target', prClone('pr1-depth10', 10, withTarget(1)),
+             merges[1], pr + [ghprbActualCommit: F1], ['src/app.c'], [exists: 'none', deps: 'none'])
+    scenario('PR builder clone, PR head that merges the target', prClone('pr2-depth10', 10, withTarget(2)),
+             S2, pr + [ghprbActualCommit: S2], ['src/app.c'], [exists: 'none'])
+    scenario('PR builder clone of depth 1, merge commit', prClone('pr1-depth1', 1, withTarget(1)),
+             merges[1], pr + [ghprbActualCommit: F1], null, [exists: 'reject', missing: 'build'])
+    scenario('PR builder clone, merge commit of a PR whose image change the target has', prClone('pr3-depth10', 10, withTarget(3)),
+             merges[3], pr + [ghprbActualCommit: D1], [], [exists: 'none'])
+    // .ci/proj_jjb.yaml fetches PR refs only, without the target.
+    scenario('PR refs only, merge commit', prClone('pr-refs-depth10', 10, ['+refs/pull/*:refs/remotes/origin/pr/*']),
+             merges[1], pr + [ghprbActualCommit: F1], ['src/app.c'], [exists: 'none'])
 } finally {
     root.deleteDir()
 }
