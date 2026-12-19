@@ -123,7 +123,9 @@ These mirror the `kubernetes:` block and apply only to K8s placement. If unset, 
 3. **Dependency changed:** any path listed in `deps:` appears in the changed-files list.
 4. **Image missing in registry:** when none of the above applies and the registry doesn't have `url`, build it.
 
-The changed-files list is what `git diff` produces against the merge base of the PR (or the previous commit on push builds). Paths must match exactly — repo-relative, no leading `./`.
+The changed-files list is what `git diff` produces against the merge base of the PR and its target branch, so a PR that is behind its target lists only its own changes. When a PR build checks out the PR's merge commit (`refs/pull/<N>/merge`) and the clone has both of its parents, the list is what that commit changes in its first parent, the target: no merge base is needed, and a change that the target already has is not listed. A push build also lists the files changed since the previously built commit, so a rollback or a revert rebuilds too. Paths must match exactly — repo-relative, no leading `./`.
+
+When the list cannot be computed, a push build rebuilds the image from its own revision. A PR build whose clone does not reach the merge base (a shallow clone of a PR that is far behind its target) fails for an entry with `deps:` or an image already in the registry, unless `build_dockers` is `true` or the build checks out the PR's merge commit with both of its parents: rebase the PR or clone more history.
 
 ### Putting it together — file change triggers
 
