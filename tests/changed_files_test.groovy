@@ -343,6 +343,11 @@ try {
         git(pulls, 'update-ref', "refs/pull/${n}/head".toString(), h)
         git(pulls, 'update-ref', "refs/pull/${n}/merge".toString(), merges[n])
     }
+    // PR 4, rebased onto G[6] since a build of its head on G[0] (F1), changes
+    // src/app.c and reverts it: it changes nothing of its own.
+    git(pulls, 'checkout', '-q', '-b', 'pr4', G[6])
+    commit(pulls, ['src/app.c': 'int main(void) { return 4; }\n'], 'PR 4: code change')
+    String E4 = commit(pulls, ['src/app.c': 'int main(void) { return 0; }\n'], 'PR 4: revert the code change')
     git(pulls, 'checkout', '-q', 'master')
 
     // A PR builder job's clone: one fetch of its refspecs at a depth.
@@ -371,6 +376,13 @@ try {
     // .ci/proj_jjb.yaml fetches PR refs only, without the target.
     scenario('PR refs only, merge commit', prClone('pr-refs-depth10', 10, ['+refs/pull/*:refs/remotes/origin/pr/*']),
              merges[1], pr + [ghprbActualCommit: F1], ['src/app.c'], [exists: 'none'])
+
+    // An empty PR diff is final: the delta since the previous build holds
+    // G[1]'s image change, older than the target's G[11] image.
+    File pullsFull = new File(root, 'pulls-full')
+    git(root, 'clone', '-q', pulls.absolutePath, pullsFull.absolutePath)
+    scenario('PR head with no changes of its own, previous build before a rebase', pullsFull, E4,
+             pr + [ghprbActualCommit: E4, GIT_COMMIT: E4, GIT_PREV_COMMIT: F1], [], [exists: 'none', deps: 'none'])
 } finally {
     root.deleteDir()
 }

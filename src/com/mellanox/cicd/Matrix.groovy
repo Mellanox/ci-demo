@@ -1372,7 +1372,9 @@ List getChangedFilesList(config) {
             return delta == null ? null : ((cFiles ?: []) + delta).unique()
         }
 
-        if (cFiles) {
+        // Even an empty list is final: the delta since the previous build can
+        // hold the target's own changes.
+        if (cFiles != null) {
             return cFiles
         }
         // Without its merge base with the target, a PR's changes are unknown:
