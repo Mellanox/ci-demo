@@ -144,7 +144,7 @@ binding.setVariable('parallel', { Map branches ->
 def shellParser = new GroovyShell(gcl, binding, cc)
 def matrix = shellParser.parse(new File(matrixPath))
 matrix.metaClass.imageExistsInRegistry = { String img, config -> registry.contains(img) }
-matrix.metaClass.runK8 = { image, branchName, config, axis -> podUrls << image.url }
+matrix.metaClass.runK8 = { image, branchName, config, axis, steps -> podUrls << image.url }
 // startPipeline() runs pipeline_stop through runK8() with its own steps.
 matrix.metaClass.runK8 = { image, branchName, config, axis, steps, wrapStage -> stopUrls << image.url }
 Map pipelineConfig = null
