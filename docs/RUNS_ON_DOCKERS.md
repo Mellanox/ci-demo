@@ -150,6 +150,20 @@ A change to anything else — even other files in `.ci/` — does **not** trigge
 
 > **Note.** The registry check covers entries with `deps:` too: an image that was never built, or that was deleted from the registry, is rebuilt even when none of its dependencies changed. A rebuild for any other reason skips the check.
 
+### PR builds and the shared tag — `pr_image_tag`
+
+By default, a PR build that rebuilds an image pushes it to `url`, the same tag that the target branch's builds and other PRs pull. They then run on the PR's image until the target branch rebuilds it. That includes the PR's own later builds after it drops its image change, since nothing rebuilds the image then.
+
+Set `pr_image_tag: true` at the top level to keep PR builds off that tag. In a PR build (the GitHub pull request builder sets `ghprbPullId`), an image with `file:` that gets rebuilt is pushed as `<tag>-pr<ghprbPullId>`, or as `latest-pr<ghprbPullId>` when `url` has no tag. A rebuild is triggered by `build_dockers=true`, by a change to `file:` or `deps:`, or by a missing registry image at the declared `url`, including when `deps:` is set and unchanged. The PR's steps then run on that image, and the `url` variable in their environment names it; `tag` and `uri` keep the declared values. An image the PR does not rebuild is still pulled from `url`. Branch builds are unchanged, and only they push `url`.
+
+`matrix.include`, `matrix.exclude` and `containerSelector` match the declared `url` in every stage. This also applies to `pipeline_start` and `pipeline_stop` selectors. For example, a selector matching `registry.example/app:dev` still selects the image when PR 42 runs on `registry.example/app:dev-pr42`.
+
+Before enabling it:
+
+- **Publishing.** After an image change merges, a branch build of the target (or a run with `build_dockers=true`) must push `url`; PR builds no longer do.
+- **Registry retention.** Each PR keeps one tag per image it rebuilt, and each later build of the PR overwrites it. A retention rule that keeps the N most recently pushed tags of a repository counts these tags too and can remove `url`'s tag. Exclude `*-pr*` tags from such rules, or give them a rule of their own.
+- **Tag immutability.** An immutability rule that covers the `*-pr*` tags makes the PR's second image build fail.
+
 ---
 
 ## Templating
