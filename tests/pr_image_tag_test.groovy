@@ -4,7 +4,7 @@
 // Without it, and in branch builds, images are pushed to the declared tag.
 // Each case runs gen_image_map(), getMatrixTasks() and buildDocker() as a
 // pipeline run does, with recording Docker, registry and pod stand-ins; the
-// cases about a lost or failed image setup run startPipeline() itself.
+// setup failure, retry and staged filter cases run startPipeline() itself.
 // Run with scripts/run_groovy_tests.sh, or with any Groovy 2.4+ and bash
 // from the repository root:
 //   groovy tests/pr_image_tag_test.groovy [path/to/Matrix.groovy]
@@ -51,6 +51,8 @@ List events = []
 List pushes = []
 List taskEnvs = []
 List podUrls = []
+List stepRuns = []
+List startUrls = []
 List stopUrls = []
 Set registry = [] as Set
 // Each queued fault makes the next build or push lose its pod ('lost') or fail.
@@ -144,9 +146,29 @@ binding.setVariable('parallel', { Map branches ->
 def shellParser = new GroovyShell(gcl, binding, cc)
 def matrix = shellParser.parse(new File(matrixPath))
 matrix.metaClass.imageExistsInRegistry = { String img, config -> registry.contains(img) }
-matrix.metaClass.runK8 = { image, branchName, config, axis, steps -> podUrls << image.url }
-// startPipeline() runs pipeline_stop through runK8() with its own steps.
-matrix.metaClass.runK8 = { image, branchName, config, axis, steps, wrapStage -> stopUrls << image.url }
+// Run the real step selector as well as the task planner. Record the URL
+// visible to each step at the shell boundary.
+matrix.metaClass.runK8 = { image, branchName, config, axis, steps ->
+    podUrls << image.url
+    steps.each { step -> matrix.run_step(image, config, step.name, step, axis, 'k8') }
+}
+// Hooks have a second selector check inside run_step, after pod creation.
+matrix.metaClass.runK8 = { image, branchName, config, axis, steps, wrapStage ->
+    matrix.run_step(image, config, branchName, steps[0], axis, 'k8')
+}
+matrix.metaClass.getDefaultShell = { config, step -> '#!/bin/sh' }
+matrix.metaClass.run_step_shell = { image, cmd, title, step, config, axis ->
+    if (step.is(config.pipeline_start)) {
+        startUrls << image.url
+    } else if (step.is(config.pipeline_stop)) {
+        stopUrls << image.url
+    } else {
+        stepRuns << [step.name, env.url]
+        if (step.run == 'false') {
+            throw new IllegalStateException('task failed')
+        }
+    }
+}
 Map pipelineConfig = null
 List pipelineChanged = null
 matrix.metaClass.loadConfigFile = { path, log -> pipelineConfig }
@@ -185,6 +207,7 @@ def run = { Map vars, List changed, Map top, List images, int setupAttempts = 1 
     events.clear()
     taskEnvs.clear()
     podUrls.clear()
+    stepRuns.clear()
     Map config = [job: 'test', registry_host: 'harbor.example.com', registry_path: '/proj',
                   kubernetes: [cloud: 'k8s'], steps: [[name: 'test', run: 'true']],
                   runs_on_dockers: images.collect { new LinkedHashMap(it) },
@@ -301,12 +324,14 @@ expect('an image with a blank file: is not built, so it keeps the declared tag',
        [events: [], pods: [SHARED], url: ['url=' + SHARED]])
 
 // One startPipeline() run, whose pipeline_stop selects the ub22 image.
-def pipeline = { Map vars, List changed, Map queued ->
+def pipeline = { Map vars, List changed, Map queued, Map overrides = [:] ->
     env.clear()
     env.putAll(vars + [conf_file: '.ci/job_matrix.yaml', BUILD_NUMBER: '7'])
     shell = { String script -> script.startsWith('test -x ') ? 1 : 0 }
     events.clear()
     podUrls.clear()
+    stepRuns.clear()
+    startUrls.clear()
     stopUrls.clear()
     faults.build = new ArrayList(queued.build ?: [])
     faults.push = new ArrayList(queued.push ?: [])
@@ -314,7 +339,7 @@ def pipeline = { Map vars, List changed, Map queued ->
     pipelineConfig = [job: 'test', registry_host: 'harbor.example.com', registry_path: '/proj',
                       kubernetes: [cloud: 'k8s'], steps: [[name: 'test', run: 'true']],
                       runs_on_dockers: [new LinkedHashMap(dockerfile)],
-                      pipeline_stop: [run: 'true', containerSelector: "{name: 'ub22'}"]] + on
+                      pipeline_stop: [run: 'true', containerSelector: "{name: 'ub22'}"]] + on + overrides
     String failure = null
     try {
         matrix.startPipeline('master')
@@ -324,7 +349,7 @@ def pipeline = { Map vars, List changed, Map queued ->
     faults.build.clear()
     faults.push.clear()
     return [events: events.clone(), pods: podUrls.clone(), stop: stopUrls.clone(), failed: failure != null,
-            failure: failure]
+            failure: failure, runs: stepRuns.clone(), start: startUrls.clone(), status: pipelineConfig.env.pipeline_status]
 }
 
 registry.clear()
@@ -347,6 +372,42 @@ expect('pipeline_stop runs on the declared image after the PR image fails to pus
        pipeline(prBuild, ['.ci/Dockerfile'], [push: ['fail', 'fail', 'fail']]),
        [events: ['build ' + PR] + ['fail push ' + PR] * 3, pods: [], stop: [SHARED], failed: true])
 check('the failed setups left the PR tag missing', !registry.contains(PR), "registry ${registry}")
+
+// Multiple stages plan tasks after image setup. The second, pull-only image
+// makes both skipping all work and ignoring a filter observable.
+String OTHER = 'harbor.example.com/tools/lint:1.0'
+List stages = [[stage: 'build', name: 'compile', run: 'true'], [stage: 'test', name: 'verify', run: 'true']]
+Map staged = [steps: stages, runs_on_dockers: [dockerfile, [name: 'lint', arch: 'x86_64', url: OTHER]]]
+Map axes = [arch: ['x86_64']]
+Map rebuilt = [events: ['build ' + PR, 'push ' + PR], stop: [PR], failed: false]
+def selected = { String url -> [pods: [url, url], runs: [['compile', url], ['verify', url]]] }
+List changed = ['.ci/Dockerfile']
+registry.clear()
+expect('staged include matches the declared URL and runs both steps on the PR image',
+       pipeline(prBuild, changed, [:], staged + [matrix: [axes: axes, include: [[url: SHARED]]]]),
+       rebuilt + selected(PR))
+expect('staged exclude still excludes the rebuilt image and keeps the other image',
+       pipeline(prBuild, changed, [:], staged + [matrix: [axes: axes, exclude: [[url: SHARED]]]]),
+       rebuilt + selected(OTHER))
+String selector = "{url: '${SHARED}'}"
+Map selectedSteps = [steps: stages.collect { it + [containerSelector: selector] }]
+expect('staged containerSelector matches the declared URL when planning and running steps',
+       pipeline(prBuild, changed, [:], staged + selectedSteps),
+       rebuilt + selected(PR))
+registry << SHARED
+expect('without a rebuild the same staged selector uses the declared image',
+       pipeline(prBuild, [], [:], staged + selectedSteps),
+       [events: [], stop: [SHARED], failed: false] + selected(SHARED))
+
+def hooks = { -> [pipeline_start: [run: 'true', containerSelector: selector],
+                  pipeline_stop: [run: 'true', containerSelector: selector]] }
+Map withHooks = rebuilt + [start: [PR], pods: [PR], runs: [['test', PR]]]
+expect('URL-selected start and stop hooks run on the pushed image',
+       pipeline(prBuild, changed, [:], hooks()),
+       withHooks + [status: 'SUCCESS'])
+expect('URL-selected cleanup still runs when the task fails',
+       pipeline(prBuild, changed, [:], hooks() + [steps: [[name: 'test', run: 'false']]]),
+       withHooks + [status: 'FAILURE', failed: true])
 
 // imageExistsInRegistry() with the manifest check failing: its podman search
 // pipeline runs with the search replaced by `tags`, and docker pull fails.
