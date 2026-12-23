@@ -1358,13 +1358,21 @@ Boolean isEnvVarSet(var) {
     return false
 }
 
+// Returns null when git fails. A failed step throws: getChangedFilesList()
+// then reports the changes as unknown, not as none.
 List tryFindChangedList(config, dcmd) {
     def cFiles = null
     def logger = config.get("logger")
     def ret = run_shell(dcmd, 'Checking changed files list')
+    if (ret.rc == 0) {
+        ret = run_shell(dcmd, 'Calculating changed files list', true)
+    }
+    if (ret.exception != null) {
+        throw ret.exception
+    }
 
     if (ret.rc == 0)  {
-        cFiles = run_shell(dcmd, 'Calculating changed files list', true).text.trim().tokenize()
+        cFiles = ret.text.trim().tokenize()
 
         cFiles.each { oneFile ->
             logger.debug("Tracking Changed File: " + oneFile)
@@ -1397,8 +1405,9 @@ List getPrMergeChangedFiles(config, sha) {
 }
 
 // Returns the files this build changes, or null when they cannot be known: a
-// branch build with no diff, or a PR whose clone does not reach a merge base
-// and whose HEAD is not its merge commit with both parents in the clone.
+// branch build with no diff, a PR whose clone does not reach a merge base and
+// whose HEAD is not its merge commit with both parents in the clone, or a git
+// step that fails.
 List getChangedFilesList(config) {
 
     def logger = config.get("logger")
@@ -1422,7 +1431,7 @@ List getChangedFilesList(config) {
         def sha = "HEAD"
         if (isEnvVarSet(env.ghprbActualCommit)) {
             sha = env.ghprbActualCommit
-            def mergeFiles = getPrMergeChangedFiles(config, sha)
+            def mergeFiles = prBuild ? getPrMergeChangedFiles(config, sha) : null
             if (mergeFiles != null) {
                 return mergeFiles
             }
@@ -1452,7 +1461,7 @@ List getChangedFilesList(config) {
         }
         // Without its merge base with the target, a PR's changes are unknown:
         // a delta since its previous build is only part of them.
-        def unknown = cFiles == null && isMergeBaseMissing("origin/${br}", sha)
+        def unknown = isMergeBaseMissing("origin/${br}", sha)
         if (!unknown && havePrev) {
             // A PR's previous build need not be an ancestor of this one.
             def prev = tryFindChangedList(config, "git diff --name-only ${env.GIT_PREV_COMMIT}...${env.GIT_COMMIT}")
@@ -1460,7 +1469,7 @@ List getChangedFilesList(config) {
                 return prev
             }
             // Without the target ref (a PR-refs-only clone) this delta is all there is.
-            unknown = cFiles == null && prev == null && isMergeBaseMissing(env.GIT_PREV_COMMIT, env.GIT_COMMIT)
+            unknown = prev == null && isMergeBaseMissing(env.GIT_PREV_COMMIT, env.GIT_COMMIT)
         }
         if (unknown) {
             logger.warn("Unable to tell which files this PR changes: the clone does not reach the merge base")
@@ -1468,7 +1477,11 @@ List getChangedFilesList(config) {
         }
 
     } catch (e) {
-        logger.warn("Unable to calc changed file list - make sure shallow clone depth is configured in Jenkins, reason: " + e)
+        if (isBuildAbort(e)) {
+            throw e
+        }
+        logger.warn("Unable to calc changed file list, reason: " + e)
+        return null
     }
 
     return []
@@ -1549,7 +1562,7 @@ def buildImage(config, image) {
             config.logger.info("Image NOT found in registry - ${img} - will build ${filename} ...")
             need_build++
         } else {
-            reportFail('docker build', "Unable to tell whether this PR changes ${filename} or its deps: the clone does not reach the merge base (see the warnings above). Rebase the PR, clone more history, or set build_dockers=true.")
+            reportFail('docker build', "Unable to tell whether this PR changes ${filename} or its deps (see the warnings above). Rebase the PR, clone more history, or set build_dockers=true.")
         }
     } else if (changed_files?.contains(filename)) {
         config.logger.info("Forcing building, by modified file: ${filename} ... ")

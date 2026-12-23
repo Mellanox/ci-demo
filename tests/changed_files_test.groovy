@@ -4,7 +4,8 @@
 // a temporary clone, then the image decision with recording docker calls. A
 // branch that is behind its target must not rebuild for the target's changes,
 // a change it makes must still rebuild, and a PR whose changes cannot be known
-// must not guess.
+// must not guess. A failed step leaves the changes unknown, and an abort still
+// stops the build.
 // Run with scripts/run_groovy_tests.sh, or with any Groovy 2.4+ and git from
 // the repository root:
 //   groovy tests/changed_files_test.groovy [path/to/Matrix.groovy]
@@ -49,11 +50,14 @@ String commit(File repo, Map files, String msg) {
 
 String matrixPath = args.length > 0 ? args[0] : 'src/com/mellanox/cicd/Matrix.groovy'
 
-// Stubs for the Jenkins classes that Matrix.groovy needs at compile time.
+// Stubs for the Jenkins classes that Matrix.groovy needs at compile time, and
+// for the exception that a user's abort throws into the running step.
 def gcl = new GroovyClassLoader(this.class.classLoader)
 [
     'com.cloudbees.groovy.cps.NonCPS': 'package com.cloudbees.groovy.cps\nimport java.lang.annotation.*\n@Retention(RetentionPolicy.RUNTIME) @interface NonCPS {}',
     'jenkins.model.Jenkins': 'package jenkins.model\nclass Jenkins {}',
+    'jenkins.model.CauseOfInterruption': 'package jenkins.model\nclass CauseOfInterruption {\n static class UserInterruption {}\n}',
+    'org.jenkinsci.plugins.workflow.steps.FlowInterruptedException': 'package org.jenkinsci.plugins.workflow.steps\nclass FlowInterruptedException extends InterruptedException {\n List causes = [new jenkins.model.CauseOfInterruption.UserInterruption()]\n boolean isActualInterruption() { true }\n}',
 ].each { name, src ->
     try {
         gcl.loadClass(name)
@@ -68,10 +72,14 @@ cc.addCompilationCustomizers(imports)
 
 // The `sh` step runs its script with bash in the current case's clone; the
 // registry checks answer from `registryHasImage`. `docker` records its calls.
+// With `fault` set, a script that starts with `fault.prefix` throws instead:
+// in each call (kind `step`), only when its output is read (`read`), or as a
+// user's abort (`abort`).
 File cwd = null
 List commands = []
 Map env = [:]
 boolean registryHasImage = true
+Map fault = null
 List dockerCalls = []
 def binding = new Binding()
 binding.setVariable('env', env)
@@ -80,6 +88,12 @@ binding.setVariable('error', { msg -> throw new BuildFailure(msg.toString()) })
 binding.setVariable('sh', { Map a ->
     String script = a.script.toString()
     commands << script
+    if (fault != null && script.startsWith(fault.prefix) && (fault.kind != 'read' || a.returnStdout)) {
+        if (fault.kind == 'abort') {
+            throw gcl.loadClass('org.jenkinsci.plugins.workflow.steps.FlowInterruptedException').newInstance()
+        }
+        throw new IllegalStateException('step failed: ' + script)
+    }
     if (script.startsWith('docker manifest inspect')) {
         return registryHasImage ? 0 : 1
     }
@@ -305,7 +319,8 @@ try {
 
     // GitHub-style PR refs: master has G[0] to G[12], and G[1] and G[11]
     // change the image. PR 1 forks at G[0]; PR 2 forks at G[0] and merges
-    // G[6]; PR 3 forks at G[10] and makes G[11]'s image change.
+    // G[6]; PR 3 forks at G[10] and makes G[11]'s image change; PR 5 forks at
+    // G[0] and changes the image's dependency.
     File pulls = new File(root, 'pulls')
     pulls.mkdirs()
     git(pulls, 'init', '-q')
@@ -334,9 +349,11 @@ try {
     git(pulls, 'checkout', '-q', '-b', 'pr3', G[10])
     String D1 = commit(pulls, ['.ci/Dockerfile': 'FROM ubuntu:24.04\nRUN true\n'], 'PR 3: image change')
     advance(12)
+    git(pulls, 'checkout', '-q', '-b', 'pr5', G[0])
+    String F5 = commit(pulls, ['.ci/install.sh': 'echo v5\n'], 'PR 5: dependency change')
     // refs/pull/N/merge: the target's tip merged with the PR head.
     Map merges = [:]
-    [1: F1, 2: S2, 3: D1].each { n, h ->
+    [1: F1, 2: S2, 3: D1, 5: F5].each { n, h ->
         git(pulls, 'checkout', '-q', '--detach', G[12])
         git(pulls, 'merge', '-q', '--no-ff', '-m', "Merge PR ${n}".toString(), h)
         merges[n] = git(pulls, 'rev-parse', 'HEAD')
@@ -348,6 +365,15 @@ try {
     git(pulls, 'checkout', '-q', '-b', 'pr4', G[6])
     commit(pulls, ['src/app.c': 'int main(void) { return 4; }\n'], 'PR 4: code change')
     String E4 = commit(pulls, ['src/app.c': 'int main(void) { return 0; }\n'], 'PR 4: revert the code change')
+    // PR 6 forks at G[0] and changes the image's dependency; its merge ref is
+    // still the one made on G[6].
+    git(pulls, 'checkout', '-q', '-b', 'pr6', G[0])
+    String F6 = commit(pulls, ['.ci/install.sh': 'echo v6\n'], 'PR 6: dependency change')
+    git(pulls, 'checkout', '-q', '--detach', G[6])
+    git(pulls, 'merge', '-q', '--no-ff', '-m', 'Merge PR 6', F6)
+    String M6 = git(pulls, 'rev-parse', 'HEAD')
+    git(pulls, 'update-ref', 'refs/pull/6/head', F6)
+    git(pulls, 'update-ref', 'refs/pull/6/merge', M6)
     git(pulls, 'checkout', '-q', 'master')
 
     // A PR builder job's clone: one fetch of its refspecs at a depth.
@@ -376,13 +402,64 @@ try {
     // .ci/proj_jjb.yaml fetches PR refs only, without the target.
     scenario('PR refs only, merge commit', prClone('pr-refs-depth10', 10, ['+refs/pull/*:refs/remotes/origin/pr/*']),
              merges[1], pr + [ghprbActualCommit: F1], ['src/app.c'], [exists: 'none'])
+    scenario('PR builder clone, merge commit of a PR 12 commits behind that changes a dependency', prClone('pr5-depth10', 10, withTarget(5)),
+             merges[5], pr + [ghprbActualCommit: F5], ['.ci/install.sh'], [deps: 'build', exists: 'none'])
+    // Without a merge base in the clone, the list is still what the merge
+    // commit changes in its own first parent: not G[11]'s image change.
+    scenario('PR builder clone of depth 5, merge commit made on G[6]', prClone('pr6-depth5', 5, withTarget(6)),
+             M6, pr + [ghprbActualCommit: F6], ['.ci/install.sh'], [deps: 'build', exists: 'none'])
 
     // An empty PR diff is final: the delta since the previous build holds
     // G[1]'s image change, older than the target's G[11] image.
     File pullsFull = new File(root, 'pulls-full')
     git(root, 'clone', '-q', pulls.absolutePath, pullsFull.absolutePath)
+    git(pullsFull, 'fetch', '-q', 'origin', '+refs/pull/*:refs/remotes/origin/pr/*')
     scenario('PR head with no changes of its own, previous build before a rebase', pullsFull, E4,
              pr + [ghprbActualCommit: E4, GIT_COMMIT: E4, GIT_PREV_COMMIT: F1], [], [exists: 'none', deps: 'none'])
+
+    // Only a PR build lists what its merge commit changes: a branch build of
+    // the same commit keeps G[11]'s image change since its previous build.
+    scenario('branch build of a PR merge commit, PR head variable set', pullsFull, merges[1],
+             [ghprbActualCommit: F1, GIT_COMMIT: merges[1], GIT_PREV_COMMIT: G[10]],
+             ['.ci/Dockerfile', 'src/app.c', 'src/lib.c'], [exists: 'build'])
+
+    // A step that fails gives no list: the changes are unknown, not none.
+    def faulty = { Map f, String label, File clone, String rev, Map vars, List expected, Map builds ->
+        fault = f
+        try {
+            scenario(label, clone, rev, vars, expected, builds)
+        } finally {
+            fault = null
+        }
+    }
+    faulty([prefix: 'git diff --name-only origin/master...', kind: 'read'],
+           'PR diff unreadable, previous build before its image change', full, P1b,
+           pr + [ghprbActualCommit: P1b, GIT_COMMIT: P1b, GIT_PREV_COMMIT: P1], null, [exists: 'reject'])
+    faulty([prefix: 'git diff', kind: 'read'], 'PR diff unreadable, no previous build', full, P1,
+           pr + [ghprbActualCommit: P1], null, [exists: 'reject'])
+    faulty([prefix: 'git diff --name-only origin/master...', kind: 'step'], 'PR diff step fails', full, P1,
+           pr + [ghprbActualCommit: P1], null, [exists: 'reject'])
+    faulty([prefix: 'git diff --name-only HEAD^1', kind: 'read'], 'merge commit diff unreadable', pullsFull, merges[1],
+           pr + [ghprbActualCommit: F1], null, [exists: 'reject'])
+    faulty([prefix: 'git diff', kind: 'read'], 'branch build, diff unreadable', full, T,
+           [GIT_COMMIT: T, GIT_PREV_COMMIT: B], null, [exists: 'build'])
+
+    // An abort during a diff stops the build.
+    git(full, 'checkout', '-q', '--detach', P1)
+    cwd = full
+    env.clear()
+    env.putAll(pr + [ghprbActualCommit: P1])
+    def aborted
+    fault = [prefix: 'git diff', kind: 'abort']
+    try {
+        aborted = matrix.getChangedFilesList([logger: logger])
+    } catch (Throwable t) {
+        aborted = t
+    } finally {
+        fault = null
+    }
+    check('abort during the PR diff: thrown', aborted?.getClass()?.simpleName == 'FlowInterruptedException',
+          "got ${aborted.inspect()}")
 } finally {
     root.deleteDir()
 }
