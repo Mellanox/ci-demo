@@ -156,6 +156,8 @@ By default, a PR build that rebuilds an image pushes it to `url`, the same tag t
 
 Set `pr_image_tag: true` at the top level to keep PR builds off that tag. In a PR build (the GitHub pull request builder sets `ghprbPullId`), an image with `file:` that gets rebuilt is pushed as `<tag>-pr<ghprbPullId>`, or as `latest-pr<ghprbPullId>` when `url` has no tag. A rebuild is triggered by `build_dockers=true`, by a change to `file:` or `deps:`, or by a missing registry image at the declared `url`, including when `deps:` is set and unchanged. The PR's steps then run on that image, and the `url` variable in their environment names it; `tag` and `uri` keep the declared values. An image the PR does not rebuild is still pulled from `url`. Branch builds are unchanged, and only they push `url`.
 
+`matrix.include`, `matrix.exclude` and `containerSelector` match the declared `url` in every stage. This also applies to `pipeline_start` and `pipeline_stop` selectors. For example, a selector matching `registry.example/app:dev` still selects the image when PR 42 runs on `registry.example/app:dev-pr42`.
+
 Before enabling it:
 
 - **Publishing.** After an image change merges, a branch build of the target (or a run with `build_dockers=true`) must push `url`; PR builds no longer do.

@@ -1136,11 +1136,23 @@ def runAgent(image, config, branchName=null, axis=null, Closure func, runInDocke
 }
 
 
-Map getTasks(axes, image, config, include, exclude, steps=config.steps) {
+// Stage planning and pipeline hooks can check selectors after a PR image
+// was pushed. Match the declared URL while the container uses the live URL.
+@NonCPS
+Map imageForSelectors(image) {
+    if (!image.declared_url) {
+        return image
+    }
+    def declared = image + [url: image.declared_url]
+    declared.remove('declared_url')
+    return declared
+}
 
+Map getTasks(axes, image, config, include, exclude, steps=config.steps) {
 
     config.logger.trace(3, "getTasks() --> image=" + image)
 
+    def axisImage = imageForSelectors(image)
     int serialNum = 1
     Map tasks = [:]
     for (int i = 0; i < axes.size(); i++) {
@@ -1153,7 +1165,7 @@ Map getTasks(axes, image, config, include, exclude, steps=config.steps) {
 
         // todo: some keys from matrix can be same as in image map and it will cause confusion
         // maybe need to prefix image keys with special prefix to distinguish or copy only non-existing keys
-        axis += image
+        axis += axisImage
         axis.put("job", config.job)
 
 
@@ -1204,7 +1216,7 @@ Map getTasks(axes, image, config, include, exclude, steps=config.steps) {
         }
 
         config.logger.trace(5, "task name " + branchName)
-        def taskImageUrl = image.url
+        def taskImageUrl = axisImage.url
         tasks[branchName] = { ->
             withEnv(refreshImageUrl(axisEnv, taskImageUrl, image.url)) {
                 if ((config.get("kubernetes") == null) &&
@@ -1284,7 +1296,8 @@ def getMatrixTasks(image, config, steps=config.steps) {
         include = resolveIncludeExcludeTemplates(include, config)
         exclude = resolveIncludeExcludeTemplates(exclude, config)
     } else {
-        axes.add(image)
+        // getTasks adds the image fields to each axis.
+        axes.add([:])
     }
 
     config.logger.trace(2, "Filters: include[" +
@@ -1491,11 +1504,12 @@ String prScopedImageUrl(String url, prId) {
 def setPrImageUrl(image, config) {
     if (image.file && isEnvVarSet(env.ghprbPullId) &&
         getConfigVal(config, ['pr_image_tag'], false).toString().toBoolean()) {
+        image.declared_url = image.url
         image.pr_url = prScopedImageUrl(image.url, env.ghprbPullId)
     }
 }
 
-// buildImage() can move an image to its PR tag after a task captured its env.
+// Task environments start with the declared URL, even after a PR image push.
 List refreshImageUrl(List axisEnv, oldUrl, newUrl) {
     if (oldUrl == newUrl) {
         return axisEnv
@@ -1873,7 +1887,7 @@ def startPipeline(String label) {
                             if (config.pipeline_start.image) {
                                 image = config.pipeline_start.image
                                 config.pipeline_start.name = "pipeline start on ${image.name}"
-                                runK8(image, config.pipeline_start.name, config, image, [config.pipeline_start], false)
+                                runK8(image, config.pipeline_start.name, config, imageForSelectors(image), [config.pipeline_start], false)
                             } else {
                                 run_step(null, config, "pipeline start", config.pipeline_start, null)
                             }
@@ -1904,7 +1918,7 @@ def startPipeline(String label) {
                     if (config.pipeline_stop.image) {
                         image = config.pipeline_stop.image
                         config.pipeline_stop.name = "pipeline stop on ${image.name}"
-                        runK8(image, config.pipeline_stop.name, config, image, [config.pipeline_stop], false)
+                        runK8(image, config.pipeline_stop.name, config, imageForSelectors(image), [config.pipeline_stop], false)
                     } else {
                         run_step(null, config, "pipeline stop", config.pipeline_stop, null)
                     }
