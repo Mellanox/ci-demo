@@ -1334,6 +1334,9 @@ def buildImage(img, filename, extra_args, config, image) {
             customImage.push()
             break
         } catch (Exception e) {
+            if (isBuildAbort(e)) {
+                throw e
+            }
             if (attempt < maxAttempts) {
                 config.logger.warn("Docker push attempt ${attempt}/${maxAttempts} failed for ${img}: ${e.message}. Retrying...")
                 sleep(time: 10, unit: 'SECONDS')
