@@ -1,0 +1,40 @@
+---
+job: ci-demo-stages-example
+
+kubernetes:
+  cloud: swx-k8s-spray
+
+runs_on_dockers:
+  - {name: 'ubuntu2204', url: 'ubuntu:22.04', arch: 'x86_64'}
+  - {name: 'rhel9', url: 'redhat/ubi9', arch: 'x86_64'}
+
+# Stages run one after another, in the order each 'stage' name first appears.
+# Within a stage the images run in parallel; on each image the stage's steps
+# run in file order unless a step sets 'parallel: true'.
+# When using 'stage', set it on every step (see USERGUIDE.md "Stages").
+
+steps:
+  - name: Build lib
+    run: echo "building lib"
+    stage: build
+
+  - name: Build tools
+    run: echo "building tools"
+    stage: build
+
+  - name: Build docs
+    run: echo "building docs"
+    stage: build
+
+  - name: Unit tests
+    run: echo "running unit tests"
+    stage: test
+
+  - name: Integration tests
+    run: echo "running integration tests"
+    stage: test
+
+  - name: Publish
+    containerSelector: "{name:'ubuntu2204'}"
+    stage: publish
+    run: echo "publishing artifacts"

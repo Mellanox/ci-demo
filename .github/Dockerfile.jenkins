@@ -4,13 +4,15 @@
 # version as jenkins.war bundled in this image (no separate CLI pin needed).
 FROM jenkins/jenkins:2.541.3-lts-jdk17
 USER root
-RUN apt-get update && apt-get install -y --no-install-recommends curl python3 python3-pip python3-venv \
+RUN apt-get update && apt-get install -y --no-install-recommends curl unzip python3 python3-pip python3-venv \
   && python3 -m venv /opt/schema-validator \
   && /opt/schema-validator/bin/pip install --no-cache-dir yamale \
   && rm -rf /var/lib/apt/lists/* \
   && mkdir -p /opt/jenkins-cli \
   && JENKINS_VERSION=$(/opt/java/openjdk/bin/java -jar /usr/share/jenkins/jenkins.war --version) \
-  && curl -fsSL "https://repo.jenkins-ci.org/public/org/jenkins-ci/main/cli/${JENKINS_VERSION}/cli-${JENKINS_VERSION}.jar" -o /opt/jenkins-cli/jenkins-cli.jar \
+  && unzip /usr/share/jenkins/jenkins.war WEB-INF/lib/cli-${JENKINS_VERSION}.jar -d /tmp \
+  && mv /tmp/WEB-INF/lib/cli-${JENKINS_VERSION}.jar /opt/jenkins-cli/jenkins-cli.jar \
+  && rm -rf /tmp/WEB-INF/ \
   && chmod 0644 /opt/jenkins-cli/jenkins-cli.jar \
   && mkdir -p /opt/docker-bin \
   && arch="${TARGETARCH:-}" \

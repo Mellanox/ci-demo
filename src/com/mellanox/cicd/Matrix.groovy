@@ -64,6 +64,23 @@ def entrySet(m) {
 }
 
 
+// True when the build is aborted: by a user, by a script with no cause, or by its upstream build being
+// cancelled. timeout(), parallel failFast and a lost agent throw the same exception with other causes.
+// Classes are matched by name, as not every Jenkins has the plugins that define them.
+@NonCPS
+boolean isBuildAbort(e) {
+    def c = e?.getClass()
+    while (c != null && c.getName() != 'org.jenkinsci.plugins.workflow.steps.FlowInterruptedException') {
+        c = c.getSuperclass()
+    }
+    if (c == null || !e.isActualInterruption()) {
+        return false
+    }
+    def abortCauses = ['jenkins.model.CauseOfInterruption$UserInterruption',
+                       'org.jenkinsci.plugins.workflow.support.steps.build.BuildTriggerCancelledCause']
+    return e.causes.every { abortCauses.contains(it.getClass().getName()) }
+}
+
 def run_shell(cmd, title, retOut=false, timeout_minutes=null) {
     def text = ""
     def rc
@@ -87,6 +104,9 @@ def run_shell(cmd, title, retOut=false, timeout_minutes=null) {
             }
         }
     } catch (e) {
+        if (isBuildAbort(e)) {
+            throw e
+        }
         err = e
         org.codehaus.groovy.runtime.StackTraceUtils.printSanitizedStackTrace(e)
     }
@@ -108,22 +128,39 @@ def run_step_shell(image, cmd, title, oneStep, config, axis=null) {
     def timeout_minutes = getConfigVal(config, ['timeout'], null, true, oneStep, true)
 
     withEnv(vars) {
-        def ret = run_shell(cmd, title, false, timeout_minutes)
+        def ret
+        def abort = null
+        try {
+            ret = run_shell(cmd, title, false, timeout_minutes)
+        } catch (e) {
+            // run_shell throws only when the build is aborted
+            abort = e
+            ret = ['text': '', 'rc': null, 'exception': e]
+        }
 
         config.logger.trace(2, "run_step_shell ${title}: rc=${ret.rc}, err=${ret.exception}")
 
-        if (ret.rc != 0) {
-            if (oneStep["onfail"] != null) {
-                run_shell(oneStep.onfail, "onfail command for ${title}")
+        // An abort can also arrive during onfail or always; the finally blocks still run the rest.
+        try {
+            try {
+                if (ret.rc != 0) {
+                    if (oneStep["onfail"] != null) {
+                        run_shell(oneStep.onfail, "onfail command for ${title}")
+                    }
+                }
+            } finally {
+                if (oneStep["always"] != null) {
+                    run_shell(oneStep.always, "always command for ${title}")
+                }
             }
+        } finally {
+            attachResults(config, oneStep, ret)
+            attachHTML(axis ?: image, config, oneStep)
         }
 
-        if (oneStep["always"] != null) {
-            run_shell(oneStep.always, "always command for ${title}")
+        if (abort != null) {
+            throw abort
         }
-
-        attachResults(config, oneStep, ret)
-        attachHTML(axis ?: image, config, oneStep)
 
         if (ret.rc != 0) {
             def msg = "Step ${title} failed with exit code=${ret.rc}"
@@ -1098,7 +1135,7 @@ def runAgent(image, config, branchName=null, axis=null, Closure func, runInDocke
 }
 
 
-Map getTasks(axes, image, config, include, exclude) {
+Map getTasks(axes, image, config, include, exclude, steps=config.steps) {
 
 
     config.logger.trace(3, "getTasks() --> image=" + image)
@@ -1127,7 +1164,7 @@ Map getTasks(axes, image, config, include, exclude) {
             continue
         }
 
-        if (!config.steps) {
+        if (!steps) {
             continue
         }
 
@@ -1141,8 +1178,8 @@ Map getTasks(axes, image, config, include, exclude) {
         def branchName = resolveTemplate(axis, tmpl, config)
 
         def canSkip = true
-        for (int j = 0; j < config.steps.size(); j++) {
-            def oneStep = config.steps[j]
+        for (int j = 0; j < steps.size(); j++) {
+            def oneStep = steps[j]
             if (!check_skip_stage(image, config, branchName, oneStep, axis)) {
                 canSkip = false
                 break
@@ -1180,11 +1217,11 @@ Map getTasks(axes, image, config, include, exclude) {
                         runBareMetal = false
                     }
                     def callback = {pimage, pconfig, pname, paxis, pruntime ->
-                        runSteps(pimage, pconfig, pname, paxis, pruntime)
+                        runSteps(pimage, pconfig, pname, paxis, steps, pruntime)
                     }
                     runAgent(image, config, branchName, axis, callback, runBareMetal)
                 } else {
-                    runK8(image, branchName, config, axis)
+                    runK8(image, branchName, config, axis, steps)
                 }
             }
         }
@@ -1214,7 +1251,24 @@ def resolveIncludeExcludeTemplates(filters, config) {
     return resolvedFilters
 }
 
-def getMatrixTasks(image, config) {
+// A step with a missing, null or empty `stage` belongs to the "default" stage.
+@NonCPS
+def getStepStage(step) {
+    return step.stage ?: "default"
+}
+
+// Stage names in the order they first appear in the steps list.
+@NonCPS
+def getUniqueStages(config) {
+    return (config.steps ?: []).collect { getStepStage(it) }.unique()
+}
+
+@NonCPS
+def getStepsForStage(config, stageName) {
+    return (config.steps ?: []).findAll { getStepStage(it) == stageName }
+}
+
+def getMatrixTasks(image, config, steps=config.steps) {
 
     def include = [], exclude = [], axes = []
     config.logger.debug("getMatrixTasks() --> image=" + image)
@@ -1237,7 +1291,26 @@ def getMatrixTasks(image, config) {
                             exclude.size() +
                             "] = " + exclude
                             )
-    return getTasks(axes, image, config, include, exclude)
+    return getTasks(axes, image, config, include, exclude, steps)
+}
+
+def collectMatrixTasks(config, arch_distro_map, steps=config.steps) {
+    def tasks = [:]
+    for (def entry in entrySet(arch_distro_map)) {
+        def images = entry.value
+        for (int j=0; j<images.size(); j++) {
+            tasks += getMatrixTasks(images[j], config, steps)
+        }
+    }
+    if (config.runs_on_agents) {
+        for (int a=0; a<config.runs_on_agents.size();a++) {
+            def image = config.runs_on_agents[a]
+            image.name = image.nodeLabel
+            image.arch = 'x86_64'
+            tasks += getMatrixTasks(image, config, steps)
+        }
+    }
+    return tasks
 }
 
 def buildImage(img, filename, extra_args, config, image) {
@@ -1353,8 +1426,9 @@ String getChangedFilesList(config) {
 }
 
 /**
- * Check if a Docker image exists in the registry without pulling it.
- * Uses podman manifest inspect (fast, fetches manifest only); otherwise falls back to docker pull.
+ * Check if a Docker image exists in the registry.
+ * Tries docker manifest inspect, then podman search --list-tags for a reference that names its
+ * registry host, then docker pull.
  * Returns true if image exists (no build needed), false if missing or check failed.
  */
 def imageExistsInRegistry(String img, config) {
@@ -1366,15 +1440,19 @@ def imageExistsInRegistry(String img, config) {
         config.logger.info("Image found in registry (docker/podman manifest) - ${img}")
         return true
     }
-    config.logger.debug("Podman manifest check failed (rc=${result.rc}), trying podman search")
+    config.logger.debug("Manifest check failed (rc=${result.rc}) - ${img}")
 
-    // Try podman search --list-tags
-    def parts = img.split(':')
-    if (parts.size() >= 1) {
+    // Try podman search --list-tags if the reference names its registry: podman reads the text before
+    // the first '/' as the registry. The tag follows a ':' after the last '/'; an earlier ':' is a port.
+    def slash = img.lastIndexOf('/')
+    def host = slash > 0 ? img.split('/')[0] : ''
+    if (host.contains('.') || host.contains(':')) {
+        def colon = img.lastIndexOf(':')
+        def parts = colon > slash ? [img.substring(0, colon), img.substring(colon + 1)] : [img]
         def quotedRepo = "'" + parts[0].replaceAll("'", "'\\\\''") + "'"
         def tag = parts.size() == 2 ? parts[1] : "latest"
         def quotedTag = "'" + tag.replaceAll("'", "'\\\\''") + "'"
-        result = run_shell("podman search --list-tags --format \"{{.Tag}}\" ${quotedRepo} 2> /dev/null | grep ${quotedTag}", "Check tag via podman search", false)
+        result = run_shell("podman search --list-tags --format \"{{.Tag}}\" ${quotedRepo} 2> /dev/null | grep -Fx -- ${quotedTag}", "Check tag via podman search", false)
         if (result.rc == 0) {
             config.logger.info("Image found in registry (podman search) - ${img}")
             return true
@@ -1388,6 +1466,13 @@ def imageExistsInRegistry(String img, config) {
         docker.image(img).pull()
         return true
     } catch (exception) {
+        if (isBuildAbort(exception)) {
+            throw exception
+        }
+        // Echo only Jenkins's exit status: other exception text can span lines or hold credentials.
+        def msg = exception.message ?: ''
+        def reason = msg.matches(/script returned exit code -?\d{1,10}/) ? 'exit code ' + msg.tokenize(' ').last() : 'error without an exit code'
+        config.logger.warn("docker pull failed for ${img}: ${reason}")
         return false
     }
 }
@@ -1417,12 +1502,11 @@ def buildImage(config, image) {
                 need_build++
             }
         }
-    } else {
-        def imageExists = imageExistsInRegistry(img, config)
-        if (!imageExists) {
-            config.logger.info("Image NOT found in registry - ${img} - will build ${filename} ...")
-            need_build++
-        }
+    }
+
+    if (!need_build && !imageExistsInRegistry(img, config)) {
+        config.logger.info("Image NOT found in registry - ${img} - will build ${filename} ...")
+        need_build++
     }
 
     if (need_build) {
@@ -1567,7 +1651,7 @@ ${jnlpRes}    - name: docker
     }
 }
 
-def run_parallel_in_chunks(config, myTasks, depth) {
+def run_parallel_in_chunks(config, myTasks, depth, stageName=null) {
 
     if (myTasks.size() == 0) {
         return
@@ -1582,11 +1666,19 @@ def run_parallel_in_chunks(config, myTasks, depth) {
     def val = getConfigVal(config, ['failFast'], false)
 
     config.logger.trace(3, "run_parallel_in_chunks: batch size is ${bSize}")
-    (myTasks.keySet() as List).collate(bSize).each {
-        def batchMap = myTasks.subMap(it)
-        batchMap['failFast'] = val
-        parallel batchMap
+    def runBatches = {
+        (myTasks.keySet() as List).collate(bSize).each {
+            def batchMap = myTasks.subMap(it)
+            batchMap['failFast'] = val
+            parallel batchMap
+        }
     }
+    if (stageName) {
+        stage(stageName) { runBatches() }
+    } else {
+        runBatches()
+    }
+
 }
 
 
@@ -1658,7 +1750,6 @@ def startPipeline(String label) {
             } else {
                 file_path = file.path
             }
-            def branches = [:]
             def config = loadConfigFile(file_path, logger)
             logger.info("New Job: '" + config.job + "'' file: " + file_path)
 
@@ -1725,17 +1816,13 @@ def startPipeline(String label) {
                             }
                         }
                     }
-                    branches += getMatrixTasks(image, config)
                 }
             }
 
-            if (config.runs_on_agents) {
-                for (int a=0; a<config.runs_on_agents.size();a++) {
-                    image = config.runs_on_agents[a]
-                    image.name = image.nodeLabel
-                    image.arch = 'x86_64'
-                    branches += getMatrixTasks(image, config)
-                }
+            def stages = getUniqueStages(config)
+            def branches = [:]
+            if (stages.size() <= 1) {
+                branches = collectMatrixTasks(config, arch_distro_map)
             }
 
             try {
@@ -1753,7 +1840,19 @@ def startPipeline(String label) {
                                 run_step(null, config, "pipeline start", config.pipeline_start, null)
                             }
                         }
-                        run_parallel_in_chunks(config, branches, bSize)
+
+                        if (stages.size() > 1) {
+                            config.logger.debug("Unique stages identified: " + stages)
+                            for (stageName in stages) {
+                                config.logger.info("Starting stage: ${stageName}")
+                                def stageBranches = collectMatrixTasks(config, arch_distro_map, getStepsForStage(config, stageName))
+                                run_parallel_in_chunks(config, stageBranches, bSize, stageName)
+                                config.logger.info("Completed stage: ${stageName}")
+                            }
+                        } else {
+                            // one stage: keep pre-stage behavior
+                            run_parallel_in_chunks(config, branches, bSize)
+                        }
                     }
                 }
                 config.env.pipeline_status = 'SUCCESS'
