@@ -17,15 +17,18 @@ int call(ctx, oneStep, config) {
 
     // library() returns at once while another parallel branch is still loading it
     def slurmLib = null
-    for (int attempt = 0; slurmLib == null; attempt++) {
+    for (int attempt = 0; attempt <= 30 && slurmLib == null; attempt++) {
+        if (attempt > 0) {
+            sleep(time: 2, unit: 'SECONDS')
+        }
         try {
             slurmLib = slurm
         } catch (MissingPropertyException e) {
-            if (attempt >= 30) {
-                throw e
-            }
-            sleep(time: 2, unit: 'SECONDS')
+            echo("slurm is not available yet, attempt ${attempt + 1} of 31")
         }
+    }
+    if (slurmLib == null) {
+        error('swx-jenkins-lib: slurm is not available after 60 seconds')
     }
 
     if (!args || args.size() < 1) {
