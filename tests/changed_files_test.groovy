@@ -304,6 +304,8 @@ try {
     // Branch builds: changes against the target plus those since the previous build.
     scenario('branch build behind the target, no previous build', full, P1,
              [:], ['src/app.c'], [exists: 'none'])
+    scenario('branch build one commit after its image change', full, P2b,
+             [GIT_COMMIT: P2b, GIT_PREV_COMMIT: P2], ['.ci/Dockerfile', 'src/app.c'], [exists: 'build'])
     scenario('build of the target tip', full, T,
              [GIT_COMMIT: T, GIT_PREV_COMMIT: B], ['.ci/Dockerfile', '.ci/install.sh'], [exists: 'build'])
     scenario('build after the target branch was moved back', rewound, B,
@@ -400,8 +402,11 @@ try {
     scenario('PR builder clone, merge commit of a PR whose image change the target has', prClone('pr3-depth10', 10, withTarget(3)),
              merges[3], pr + [ghprbActualCommit: D1], [], [exists: 'none'])
     // .ci/proj_jjb.yaml fetches PR refs only, without the target.
-    scenario('PR refs only, merge commit', prClone('pr-refs-depth10', 10, ['+refs/pull/*:refs/remotes/origin/pr/*']),
+    File prRefs = prClone('pr-refs-depth10', 10, ['+refs/pull/*:refs/remotes/origin/pr/*'])
+    scenario('PR refs only, merge commit', prRefs,
              merges[1], pr + [ghprbActualCommit: F1], ['src/app.c'], [exists: 'none'])
+    scenario('PR refs only, merge commit of a PR that changes a dependency', prRefs,
+             merges[5], pr + [ghprbActualCommit: F5], ['.ci/install.sh'], [deps: 'build'])
     scenario('PR builder clone, merge commit of a PR 12 commits behind that changes a dependency', prClone('pr5-depth10', 10, withTarget(5)),
              merges[5], pr + [ghprbActualCommit: F5], ['.ci/install.sh'], [deps: 'build', exists: 'none'])
     // Without a merge base in the clone, the list is still what the merge
@@ -443,6 +448,17 @@ try {
            pr + [ghprbActualCommit: F1], null, [exists: 'reject'])
     faulty([prefix: 'git diff', kind: 'read'], 'branch build, diff unreadable', full, T,
            [GIT_COMMIT: T, GIT_PREV_COMMIT: B], null, [exists: 'build'])
+    // The same for the checks that choose which diff to run.
+    faulty([prefix: 'git merge-base origin/master ', kind: 'step'],
+           'merge base check fails, shallow clone, PR that changes the Dockerfile', shallow, P2,
+           pr + [ghprbActualCommit: P2], null, [exists: 'reject'])
+    faulty([prefix: 'git merge-base origin/master ', kind: 'step'],
+           'merge base check fails, PR built one commit after its image change', shallow2, P2b,
+           pr + [ghprbActualCommit: P2b, GIT_COMMIT: P2b, GIT_PREV_COMMIT: P2], null, [exists: 'reject'])
+    faulty([prefix: 'p2=$(', kind: 'step'], 'merge commit check fails, PR refs only', prRefs, merges[5],
+           pr + [ghprbActualCommit: F5], null, [deps: 'reject'])
+    faulty([prefix: 'git ls-remote ', kind: 'step'], 'branch name check fails, branch build after an image change',
+           full, P2b, [GIT_COMMIT: P2b, GIT_PREV_COMMIT: P2], null, [exists: 'build'])
 
     // An abort during a diff stops the build.
     git(full, 'checkout', '-q', '--detach', P1)

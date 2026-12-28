@@ -1358,6 +1358,16 @@ Boolean isEnvVarSet(var) {
     return false
 }
 
+// The exit status of cmd. run_shell returns a failed step with no status;
+// this throws it instead, so no caller reads the failure as git's answer.
+Integer shellStatus(cmd, title) {
+    def ret = run_shell(cmd, title)
+    if (ret.exception != null) {
+        throw ret.exception
+    }
+    return ret.rc
+}
+
 // Returns null when git fails. A failed step throws: getChangedFilesList()
 // then reports the changes as unknown, not as none.
 List tryFindChangedList(config, dcmd) {
@@ -1388,7 +1398,7 @@ List tryFindChangedList(config, dcmd) {
 // True when both commits are in the clone but share no history there, as in a
 // clone too shallow to reach their merge base.
 Boolean isMergeBaseMissing(a, b) {
-    return run_shell("git merge-base ${a} ${b}", 'Checking for a merge base').rc == 1
+    return shellStatus("git merge-base ${a} ${b}", 'Checking for a merge base') == 1
 }
 
 // What the PR's merge commit changes in its first parent, the target: it needs
@@ -1398,7 +1408,7 @@ List getPrMergeChangedFiles(config, sha) {
     def isPrMerge = 'p2=$(git rev-parse -q --verify "HEAD^2^{commit}") && ' +
         'head=$(git rev-parse -q --verify "' + sha + '^{commit}") && ' +
         'test "$p2" = "$head" && git rev-parse -q --verify "HEAD^1^{commit}" > /dev/null'
-    if (run_shell(isPrMerge, 'Checking for a PR merge commit').rc != 0) {
+    if (shellStatus(isPrMerge, 'Checking for a PR merge commit') != 0) {
         return null
     }
     return tryFindChangedList(config, 'git diff --name-only HEAD^1 HEAD')
@@ -1420,9 +1430,8 @@ List getChangedFilesList(config) {
         if (prBuild) {
             br = env.ghprbTargetBranch
         } else {
-            def ret = run_shell('git ls-remote -q | grep -q refs/heads/master', 'detecting branch name')
             // master or main?
-            if (ret.rc == 0) {
+            if (shellStatus('git ls-remote -q | grep -q refs/heads/master', 'detecting branch name') == 0) {
                 br = 'master'
             } else {
                 br = 'main'
