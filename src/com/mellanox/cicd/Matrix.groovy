@@ -1415,9 +1415,9 @@ List getPrMergeChangedFiles(config, sha) {
 }
 
 // Returns the files this build changes, or null when they cannot be known: a
-// branch build with no diff, a PR whose clone does not reach a merge base and
-// whose HEAD is not its merge commit with both parents in the clone, or a git
-// step that fails.
+// branch build with no diff or whose clone does not reach a merge base, a PR
+// whose clone does not reach a merge base and whose HEAD is not its merge
+// commit with both parents in the clone, or a git step that fails.
 List getChangedFilesList(config) {
 
     def logger = config.get("logger")
@@ -1457,8 +1457,15 @@ List getChangedFilesList(config) {
             if (!havePrev) {
                 return cFiles
             }
+            // Without its merge base with the target, a branch's changes are
+            // unknown too.
+            if (cFiles == null && isMergeBaseMissing("origin/${br}", sha)) {
+                logger.warn("Unable to tell which files this branch changes: the clone does not reach the merge base")
+                return null
+            }
             // A branch build adds its delta since the previous build, so a
-            // rollback or a revert rebuilds too.
+            // rollback or a revert rebuilds too. Without the target ref, the
+            // delta is all there is.
             def delta = tryFindChangedList(config, "git diff --name-only ${env.GIT_PREV_COMMIT} ${env.GIT_COMMIT}")
             return delta == null ? null : ((cFiles ?: []) + delta).unique()
         }

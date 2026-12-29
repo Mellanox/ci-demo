@@ -318,6 +318,12 @@ try {
              [GIT_COMMIT: P1, GIT_PREV_COMMIT: gone], null, [exists: 'build'])
     scenario('shallow clone, branch build without a previous build', shallow, P1,
              [:], null, [exists: 'build'])
+    scenario('shallow clone, branch build one commit after its image change', shallow2, P2b,
+             [GIT_COMMIT: P2b, GIT_PREV_COMMIT: P2], null, [exists: 'build'])
+    scenario('shallow clone, repeated branch build after its image change', shallow2, P2b,
+             [GIT_COMMIT: P2b, GIT_PREV_COMMIT: P2b], null, [exists: 'build'])
+    scenario('no target ref, branch build after an image change', noTarget, P1b,
+             [GIT_COMMIT: P1b, GIT_PREV_COMMIT: P1], ['.ci/Dockerfile'], [exists: 'build'])
 
     // GitHub-style PR refs: master has G[0] to G[12], and G[1] and G[11]
     // change the image. PR 1 forks at G[0]; PR 2 forks at G[0] and merges
