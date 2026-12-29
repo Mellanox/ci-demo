@@ -545,7 +545,8 @@ def parseSelector(String text) {
     }
     Map ret = [:]
     int pos = 0
-    def entry = body =~ /\G\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|-?(?:0|[1-9][0-9]*)|true|false)\s*(?:,|\z)/
+    // Possessive quoted bodies (*+) keep the stack depth constant, so a long value cannot overflow it.
+    def entry = body =~ /\G\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*('(?:[^'\\]|\\.)*+'|"(?:[^"\\]|\\.)*+"|-?(?:0|[1-9][0-9]*)|true|false)\s*(?:,|\z)/
     while (entry.find()) {
         String raw = entry.group(2)
         def value

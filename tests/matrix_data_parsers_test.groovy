@@ -175,6 +175,55 @@ def listResult = attempt { matrix.stringToList(["{name: 'ok'}", "{name: System.s
 check('list selector with a code element is a config error', listResult.config?.contains('Invalid selector'), listResult)
 check('list selector with a code element ran no code', !ranCode(), 'the payload ran')
 
+// A long quoted value, valid or unterminated, gives a value or a config error,
+// never a StackOverflowError, also through both selector fields of a step.
+int longLen = 100000
+String longA = 'a' * longLen
+def brief = { r ->
+    if (r.containsKey('unexpected')) {
+        return r.unexpected.take(200)
+    }
+    return r.containsKey('config') ? 'config error: ' + r.config.take(100) : 'value: ' + r.value.toString().take(100)
+}
+[
+    ["{name: '" + longA + "'}", [name: longA]],
+    ['{name: "' + longA + '"}', [name: longA]],
+    ["{name: '" + ("\\'" * longLen) + "'}", [name: "'" * longLen]],
+    ['{name: "' + ('\\$' * longLen) + '"}', [name: '$' * longLen]],
+].each { s, expected ->
+    def r = attempt { matrix.toStringMap(s) }
+    check("selector ${show(s)} -> a ${longLen}-char value", r.containsKey('value') && typed(r.value) == typed(expected), brief(r))
+}
+[
+    "{name: '" + longA + "}",
+    '{name: "' + longA + '}',
+    "{name: '" + ("\\'" * longLen) + "}",
+].each { s ->
+    def r = attempt { matrix.toStringMap(s) }
+    check("selector ${show(s)} is a config error", r.config?.contains('Invalid selector'), brief(r))
+}
+// matchMapEntry compiles the value as a pattern, and the JDK prepares a long
+// literal pattern in quadratic time when its text repeats: use varied letters.
+def rnd = new Random(162)
+def letters = new StringBuilder()
+longLen.times { letters.append((char) (97 + rnd.nextInt(26))) }
+String longMixed = letters.toString()
+def stepConfig = [logger: logger]
+def shortAxis = [name: 'ordinary']
+def longAxis = [name: longMixed]
+['containerSelector', 'agentSelector'].each { field ->
+    ['single': "'", 'double': '"'].each { quoting, q ->
+        def step = [name: 'long', (field): '{name: ' + q + longMixed + q + '}']
+        def r = attempt { matrix.check_skip_stage(shortAxis, stepConfig, 'long', step, shortAxis) }
+        check("${field} with a long ${quoting}-quoted value skips a step on another axis", r.value == true, brief(r))
+        r = attempt { matrix.check_skip_stage(longAxis, stepConfig, 'long', step, longAxis) }
+        check("${field} with a long ${quoting}-quoted value runs the step on its axis", r.value == false, brief(r))
+        step = [name: 'long', (field): '{name: ' + q + longA + '}']
+        r = attempt { matrix.check_skip_stage(shortAxis, stepConfig, 'long', step, shortAxis) }
+        check("${field} with a long unterminated ${quoting}-quoted value is a config error", r.config?.contains('Invalid selector'), brief(r))
+    }
+}
+
 // --------------------------------------------------------- imagePullSecrets
 def name253 = 'a' * 253
 def secretCases = [
