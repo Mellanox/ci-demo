@@ -67,18 +67,22 @@ def entrySet(m) {
 // True when the build is aborted: by a user, by a script with no cause, or by its upstream build being
 // cancelled. timeout(), parallel failFast and a lost agent throw the same exception with other causes.
 // Classes are matched by name, as not every Jenkins has the plugins that define them.
+// The Groovy sandbox allows isActualInterruption() and getCauses() only after an administrator approves
+// them. Without the approval the reason is unknown, and any interruption, a timeout() included, counts
+// as an abort: a cancelled build must not go on to build and push an image.
 @NonCPS
 boolean isBuildAbort(e) {
-    def c = e?.getClass()
-    while (c != null && c.getName() != 'org.jenkinsci.plugins.workflow.steps.FlowInterruptedException') {
-        c = c.getSuperclass()
-    }
-    if (c == null || !e.isActualInterruption()) {
+    // The class is final, so there are no subclasses to look for
+    if (e?.getClass()?.getName() != 'org.jenkinsci.plugins.workflow.steps.FlowInterruptedException') {
         return false
     }
     def abortCauses = ['jenkins.model.CauseOfInterruption$UserInterruption',
                        'org.jenkinsci.plugins.workflow.support.steps.build.BuildTriggerCancelledCause']
-    return e.causes.every { abortCauses.contains(it.getClass().getName()) }
+    try {
+        return e.isActualInterruption() && e.causes.every { abortCauses.contains(it.getClass().getName()) }
+    } catch (SecurityException rejected) {
+        return true
+    }
 }
 
 def run_shell(cmd, title, retOut=false, timeout_minutes=null) {
@@ -133,7 +137,7 @@ def run_step_shell(image, cmd, title, oneStep, config, axis=null) {
         try {
             ret = run_shell(cmd, title, false, timeout_minutes)
         } catch (e) {
-            // run_shell throws only when the build is aborted
+            // run_shell throws only when isBuildAbort() is true
             abort = e
             ret = ['text': '', 'rc': null, 'exception': e]
         }
