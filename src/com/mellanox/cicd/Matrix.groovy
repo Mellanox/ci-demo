@@ -190,8 +190,10 @@ def forceCleanup(prefix='', redirect='') {
 }
 
 def forceCleanupWS() {
-
-    def res = forceCleanup('','&>/dev/null')
+    // Jenkins runs this under /bin/sh. There `&>` is not a redirect: `&` backgrounds
+    // rm, which deletes .git while checkout is fetching. The first build fails and a
+    // rerun passes. `>/dev/null 2>&1` waits until the wipe finishes.
+    def res = forceCleanup('','>/dev/null 2>&1')
     if (res.rc != 0) {
         res = forceCleanup('sudo','')
         if (res.rc != 0) {
